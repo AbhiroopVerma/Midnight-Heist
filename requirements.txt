@@ -1,0 +1,5 @@
+numpy>=1.24
+pygame-ce>=2.4      # or classic pygame>=2.1 (don't install both)
+matplotlib>=3.7
+pillow>=9.1
+pytest>=7

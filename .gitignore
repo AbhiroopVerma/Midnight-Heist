@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+checkpoints/*.npz
+logs/*.csv
+gifs/*
+plots/*
+!checkpoints/.gitkeep
+!logs/.gitkeep
+!gifs/.gitkeep
+!plots/.gitkeep
+.DS_Store
+.venv/
