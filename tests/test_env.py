@@ -8,79 +8,94 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config as cfg                                   # noqa: E402
 from env import HeistEnv, Museum                       # noqa: E402
-from guards import PatrolGuard                         # noqa: E402
-from agents.tabular import QAgent                      # noqa: E402
+from agents.tabular import QAgent, RouteEncoder        # noqa: E402
 
 M = Museum()
 
 
+def fresh(guard=(10, 4, cfg.E), phase=0, thief=None, gold=False):
+    """An env with everyone placed by hand."""
+    env = HeistEnv(seed=0)
+    env.reset(env.starts()[0])
+    env.gx, env.gy, env.gdir = guard
+    env.sphase = phase
+    if thief:
+        env.tx, env.ty = thief
+    env.has_gold = gold
+    return env
+
+
 def test_cone_lights_corridor():
-    cone = M.cone(1, 3, cfg.E)
-    assert {(2, 3), (3, 3), (4, 3)} <= cone
+    assert {(5, 4), (6, 4), (7, 4)} <= M.cone(4, 4, cfg.E)
 
 
 def test_cone_blocked_by_wall():
-    # guard at (4,3) looking South: the wall at (4,4) hides the gold at (4,5)
-    cone = M.cone(4, 3, cfg.S)
-    assert (4, 5) not in cone
-    assert (4, 4) not in cone           # walls are never "lit floor"
+    cone = M.cone(10, 4, cfg.S)          # (10,5) is a wall, so nothing below it is lit
+    assert (10, 6) not in cone and (10, 5) not in cone
 
 
 def test_cone_never_behind():
-    cone = M.cone(5, 3, cfg.E)
-    assert (4, 3) not in cone and (5, 3) not in cone
+    cone = M.cone(8, 4, cfg.E)
+    assert (7, 4) not in cone and (8, 4) not in cone
 
 
 def test_wall_bump_stays_put():
-    env = HeistEnv(guard=PatrolGuard(), seed=0)
-    env.reset(guard_start=(8, 3, cfg.S))
-    s, r, done, info = env.step(0)      # up from (1,1) is a wall
-    assert (env.tx, env.ty) == (1, 1) and info["bumped"]
+    env = fresh()
+    s, r, done, info = env.step(0)      # up from the skylight is a wall
+    assert (env.tx, env.ty) == M.spawn and info["bumped"]
 
 
 def test_exit_locked_without_gold():
-    env = HeistEnv(guard=PatrolGuard(), seed=0)
-    env.reset(guard_start=(8, 3, cfg.W))
-    env.tx, env.ty = 7, 8
-    s, r, done, info = env.step(3)      # right, onto E, but no gold
-    assert (env.tx, env.ty) == (8, 8) and not done
+    env = fresh(thief=(17, 1))
+    s, r, done, info = env.step(3)
+    assert (env.tx, env.ty) == M.exit and not done
 
 
 def test_gold_pickup_once():
-    env = HeistEnv(guard=PatrolGuard(), seed=0)
-    env.reset(guard_start=(8, 3, cfg.S))
-    env.tx, env.ty = 3, 5
-    s, r, done, info = env.step(3)      # right, onto the gold
+    env = fresh(thief=(15, 11), phase=0)    # searchlight faces North
+    s, r, done, info = env.step(3)
     assert info["gold"] and env.has_gold and r > 1.0
-    s, r, done, info = env.step(2)      # step off
-    s, r, done, info = env.step(3)      # step back on: no second reward
+    env.step(2)
+    s, r, done, info = env.step(3)
     assert not info["gold"] and r < 0
 
 
 def test_escape():
-    env = HeistEnv(guard=PatrolGuard(), seed=0)
-    env.reset(guard_start=(1, 3, cfg.E))
-    env.tx, env.ty, env.has_gold = 7, 8, True
+    env = fresh(thief=(17, 1), gold=True)
     s, r, done, info = env.step(3)
     assert done and info["outcome"] == "escape" and r > 9
 
 
 def test_walking_into_guard_is_caught():
-    env = HeistEnv(guard=PatrolGuard(), seed=0)
-    env.reset(guard_start=(4, 3, cfg.W))
-    env.tx, env.ty = 4, 2               # guard is directly below, facing away
-    s, r, done, info = env.step(1)      # walk down into him
-    assert done and info["outcome"] == "caught"
+    env = fresh(guard=(10, 4, cfg.W), thief=(11, 4))   # guard facing away
+    s, r, done, info = env.step(2)
+    assert done and info["outcome"] == "caught" and info["caught_by"] == "guard"
 
 
-def test_patrol_loop_is_18_steps():
-    assert len(PatrolGuard().route) == 18
+def test_searchlight_catches():
+    env = fresh(thief=(15, 10), phase=2 * cfg.SEARCH_HOLD)  # facing South
+    s, r, done, info = env.step(3)                         # step into its light
+    assert done and info["caught_by"] == "searchlight"
+
+
+def test_patrol_and_searchlight_in_lockstep():
+    env = HeistEnv()
+    assert len(env.guard.route) == 36
+    assert len(env.guard.route) % env.search.period == 0
+
+
+def test_compass_does_not_punish_gold():
+    env = fresh(thief=(15, 11), phase=0)
+    env.shaping_k = 0.3
+    s, r, done, info = env.step(3)
+    assert info["gold"] and info["shaping"] > 0
 
 
 def test_terminal_update_does_not_bootstrap():
-    agent = QAgent(alpha=1.0, gamma=0.99, seed=0)
-    s = (1, 1, 1, 3, cfg.E, 0)
-    s2 = (2, 1, 2, 3, cfg.E, 0)
-    agent.Q[s2] = 100.0                 # a huge value that must be ignored
+    env = HeistEnv()
+    agent = QAgent(RouteEncoder(env), alpha=1.0, gamma=0.99, seed=0)
+    s = env.reset(env.starts()[0])
+    s2 = (2, 1) + s[2:]
+    agent.Q[agent.enc(s2)] = 100.0       # a huge value that must be ignored
     agent.update(s, 3, -10.0, s2, 0, done=True)
-    assert np.isclose(agent.Q[s + (3,)], -10.0)
+    assert np.isclose(agent.q(s)[3], -10.0)

@@ -1,54 +1,73 @@
 """
-guards.py: guard policies.
+guards.py: the museum's security.
 
-Phase 1-2 uses PatrolGuard: it walks the row-3 corridor back and forth and
-stops at each end to look around. Its next action depends only on where it
-stands and which way it faces, which keeps the thief's problem Markov.
+PatrolGuard  walks a loop of waypoints, turning clockwise at corners.
+Searchlight  a fixed turret in the vault that turns N -> E -> S -> W.
+
+Both are deterministic, and the guard's next action depends only on where it
+stands and which way it faces. That keeps the thief's problem Markov.
 """
 from __future__ import annotations
 
 import config as cfg
 
 
+def _dir_towards(a, b):
+    (x0, y0), (x1, y1) = a, b
+    if x1 > x0:
+        return cfg.E
+    if x1 < x0:
+        return cfg.W
+    if y1 > y0:
+        return cfg.S
+    return cfg.N
+
+
 class PatrolGuard:
-    """Walks y=3 from x=1 to x=8 and back.
+    def __init__(self, waypoints=cfg.PATROL):
+        self.waypoints = list(waypoints)
+        self.route, self.next_action = self._build_route()
+        self.index = {st: i for i, st in enumerate(self.route)}
 
-    At the east end it looks South (down the right column), then turns West.
-    At the west end it looks North (up toward the skylight!), then turns East.
-    One full loop = 7 moves + 2 turns + 7 moves + 2 turns = 18 steps.
-    """
-
-    def __init__(self, y: int = 3, x_min: int = 1, x_max: int = 8):
-        self.y, self.x_min, self.x_max = y, x_min, x_max
-        self.route = self._build_route()
+    def _build_route(self):
+        """Walk the loop once and record every (x, y, dir) plus the action taken there."""
+        wps = self.waypoints
+        x, y = wps[0]
+        d = _dir_towards(wps[0], wps[1])
+        k = 1
+        route, nxt = [], {}
+        while True:
+            state = (x, y, d)
+            if state in nxt:
+                return route, nxt
+            want = _dir_towards((x, y), wps[k])
+            if d != want:
+                a = cfg.TURN
+                d2 = (d + 1) % 4
+                x2, y2 = x, y
+            else:
+                a = {cfg.N: 0, cfg.S: 1, cfg.W: 2, cfg.E: 3}[d]
+                dx, dy = cfg.DIR_VEC[d]
+                x2, y2, d2 = x + dx, y + dy, d
+            route.append(state)
+            nxt[state] = a
+            x, y, d = x2, y2, d2
+            if (x, y) == wps[k]:
+                k = (k + 1) % len(wps)
 
     def act(self, state) -> int:
-        _, _, gx, gy, gdir, _ = state
-        if gdir == cfg.E:
-            return cfg.TURN if gx >= self.x_max else 3      # move E
-        if gdir == cfg.W:
-            return cfg.TURN if gx <= self.x_min else 2      # move W
-        return cfg.TURN                                     # facing N or S: keep turning
+        return self.next_action[(state[2], state[3], state[4])]
 
-    def _build_route(self) -> list[tuple[int, int, int]]:
-        """Simulate one loop to list every (x, y, dir) the guard passes through."""
-        x, d = self.x_min, cfg.E
-        route = []
-        while True:
-            route.append((x, self.y, d))
-            a = self.act((0, 0, x, self.y, d, 0))
-            if a == cfg.TURN:
-                d = (d + 1) % 4
-            else:
-                x += cfg.ACTION_VEC[a][0]
-                d = cfg.ACTION_TO_DIR[a]
-            if (x, self.y, d) == route[0]:
-                return route
+    def starts(self, museum=None):
+        return list(self.route)
 
-    def starts(self, museum) -> list[tuple[int, int, int]]:
-        """Every point of the patrol where the thief isn't already spotted at spawn."""
-        ok = []
-        for gx, gy, gd in self.route:
-            if museum.spawn not in museum.cone(gx, gy, gd) and museum.spawn != (gx, gy):
-                ok.append((gx, gy, gd))
-        return ok
+
+class Searchlight:
+    """Turns clockwise one quarter every `hold` steps. phase in [0, 4*hold)."""
+
+    def __init__(self, pos, hold=cfg.SEARCH_HOLD):
+        self.pos, self.hold = pos, hold
+        self.period = 4 * hold
+
+    def direction(self, phase: int) -> int:
+        return (phase // self.hold) % 4

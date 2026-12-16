@@ -1,20 +1,22 @@
 """
 render.py: draws Midnight Heist. Reads env snapshots, never changes the game.
 
-Frame recipe (in this order, every frame):
-  1. pre-baked museum (floor, carpet, walls, paintings, shadows)
-  2. dynamic props (hatch, pedestal, gem, rope, footprints)
-  3. characters (shadows, thief/ghosts, guard)
-  4. DARKNESS: fill the board with night, then carve holes where lights are
-     (moonlight, gold glow, hatch lamp, thief glow, the guard's raycast flashlight)
-  5. add coloured light on top (BLEND_ADD), dust motes, sparks
-  6. overlays (lit tiles, value heatmap, policy arrows, visits), labels, rings
-  7. vignette, flashes, stamps, floating text, fades
-  8. sidebar HUD
+Frame recipe, every frame:
+  1. the baked museum (art.py): floors, walls, paintings, statues, columns
+  2. floor props: footprints, exit hatch, gold pedestal
+  3. NIGHT: fill the board with darkness, then carve out every light
+     (static: moonbeams, picture lights, sconces | dynamic: the guard's torch,
+     the vault searchlight, the gold, the thief, the hatch lamp)
+  4. add coloured light back on top, then things that glow by themselves
+  5. brain overlays (values / policy / visits / lit tiles)
+  6. gem, characters (walk cycles), turret, neon sign, particles
+  7. post: bloom, vignette, film grain, alarm, stamps, camera punch-in, letterbox
+  8. the sidebar HUD
 """
 from __future__ import annotations
 
 import math
+import os
 import random
 
 import numpy as np
@@ -23,14 +25,14 @@ import pygame.gfxdraw as gfx
 
 import config as cfg
 import fx
-from fx import ease_out_back, ease_out_cubic, lerp, lerp_angle, lerp_color, smoothstep
+from art import MuseumArt
+from fx import ease_in_cubic, ease_out_back, ease_out_cubic, lerp, lerp_angle, lerp_color, smoothstep
 
 C = cfg.C
-T = cfg.TILE
-DIR_ANGLE = [math.atan2(dy, dx) for dx, dy in cfg.DIR_VEC]       # screen radians
-AMBIENT = 150                                                    # night darkness (0-255)
-CONE_RANGE = 3.65 * T
-CONE_HALF = math.radians(35)
+T = 64                       # set for real when the Renderer is created
+K = 1.0                      # T / 64
+DIR_ANGLE = [math.atan2(dy, dx) for dx, dy in cfg.DIR_VEC]
+AMBIENT = 172                # how dark the night is (0-255)
 
 PLASMA = [(13, 8, 135), (126, 3, 168), (204, 71, 120), (248, 149, 64), (240, 249, 33)]
 MAGMA = [(0, 0, 4), (81, 18, 124), (183, 55, 121), (252, 137, 97), (252, 253, 191)]
@@ -47,7 +49,7 @@ def center(tile):
 
 
 def aa_circle(surf, color, c, r, fill=True):
-    x, y, r = int(round(c[0])), int(round(c[1])), int(round(r))
+    x, y, r = int(round(c[0])), int(round(c[1])), max(1, int(round(r)))
     if fill:
         gfx.filled_circle(surf, x, y, r, color)
     gfx.aacircle(surf, x, y, r, color)
@@ -60,7 +62,6 @@ def aa_poly(surf, color, pts):
 
 
 def thick_line(surf, color, a, b, w):
-    """Antialiased thick line as a polygon."""
     ax, ay = a
     bx, by = b
     dx, dy = bx - ax, by - ay
@@ -70,13 +71,15 @@ def thick_line(surf, color, a, b, w):
 
 
 # ==========================================================================
-# Character sprites: drawn at 3x and smooth-scaled down (free antialiasing),
-# cached per facing angle so rotating characters cost almost nothing.
+# Character sprites: drawn at 3x then smooth-scaled (free antialiasing),
+# cached per (facing, walk phase) so animation costs almost nothing.
 # ==========================================================================
-SPR = 112           # sprite canvas size
-SC = SPR // 2       # sprite centre
-SS = 3              # supersampling factor
+SS = 3
 _sprite_cache: dict = {}
+
+
+def _spr_size():
+    return int(1.9 * T)
 
 
 def _capsule(surf, color, a, b, r):
@@ -90,8 +93,8 @@ def _capsule(surf, color, a, b, r):
 
 
 def _crescent(surf, color, c, f_ang, r_out, r_in, half_deg):
+    n = 18
     pts = []
-    n = 16
     for i in range(n + 1):
         a = f_ang + math.radians(-half_deg + 2 * half_deg * i / n)
         pts.append((c[0] + math.cos(a) * r_out, c[1] + math.sin(a) * r_out))
@@ -104,86 +107,118 @@ def _crescent(surf, color, c, f_ang, r_out, r_in, half_deg):
 def _frame(ang):
     f = (math.cos(ang), math.sin(ang))
     sd = (-f[1], f[0])
-    c = SC * SS
+    c = _spr_size() * SS / 2
+    u = K * SS
 
     def at(fw, sw):
-        return (c + (f[0] * fw + sd[0] * sw) * SS, c + (f[1] * fw + sd[1] * sw) * SS)
-    return at
+        return (c + (f[0] * fw + sd[0] * sw) * u, c + (f[1] * fw + sd[1] * sw) * u)
+    return at, (lambda v: v * u)
 
 
-def _quant(ang):
-    q = int(round(ang / math.tau * 96)) % 96
-    return q, q / 96 * math.tau
+def _quant(ang, n=96):
+    q = int(round(ang / math.tau * n)) % n
+    return q, q / n * math.tau
 
 
-def thief_sprite(ang, has_gold, tint=None, frame=0):
+def thief_sprite(ang, has_gold, tint=None, phase=0.0, moving=False):
     q, ang = _quant(ang)
-    key = ("thief", q, has_gold, tint)
+    ph = int(phase * 8) % 8 if moving else -1
+    key = ("thief", T, q, has_gold, tint, ph)
     if key in _sprite_cache:
         return _sprite_cache[key]
     rim = tint or C["thief"]
-    big = pygame.Surface((SPR * SS, SPR * SS), pygame.SRCALPHA)
-    at = _frame(ang)
-    R = lambda v: v * SS                                  # noqa: E731
-    if has_gold:                                          # the loot sack on its back
-        pygame.draw.circle(big, (120, 84, 24), at(-18, 0), R(13.5))
-        pygame.draw.circle(big, (206, 160, 62), at(-18, 0), R(12))
-        pygame.draw.circle(big, (240, 200, 104), at(-20, -3), R(6))
-        pygame.draw.circle(big, (150, 108, 40), at(-8, 0), R(4))
-        dollar = fx.text("ui_bold", 13 * SS, "$", (110, 74, 18))
-        p = at(-18, 0)
-        big.blit(dollar, (p[0] - dollar.get_width() / 2, p[1] - dollar.get_height() / 2))
-    for side in (-1, 1):                                  # gloved hands, reaching forward
-        _capsule(big, rim, at(2, side * 15), at(13, side * 17), R(7.5))
-        _capsule(big, (52, 64, 104), at(2, side * 15), at(13, side * 17), R(5.5))
-    _capsule(big, rim, at(-3, -9), at(-3, 9), R(15.5))    # shoulders: glowing rim
-    _capsule(big, (28, 33, 58), at(-3, -9), at(-3, 9), R(13))
-    for off in (-9, -2):                                  # burglar stripes
-        pygame.draw.line(big, (74, 86, 128), at(off, -18), at(off, 18), R(3))
-    pygame.draw.circle(big, (16, 19, 34), at(3, 0), R(12.5))       # beanie
-    pygame.draw.circle(big, (40, 46, 74), at(0, -4), R(4))         # beanie highlight
-    _crescent(big, rim, at(3, 0), ang, R(12.6), R(7.2), 78)        # the mask
+    n = _spr_size()
+    big = pygame.Surface((n * SS, n * SS), pygame.SRCALPHA)
+    at, R = _frame(ang)
+    stride = math.sin(ph / 8 * math.tau) * 5.5 if moving else 0.0
+    for side, sgn in ((-1, 1), (1, -1)):                          # feet
+        pygame.draw.circle(big, (10, 12, 22), at(1 + sgn * stride, side * 5.5), R(4))
+    if has_gold:                                                  # loot sack
+        pygame.draw.circle(big, (110, 76, 22), at(-15, 0), R(11.5))
+        pygame.draw.circle(big, (206, 160, 62), at(-15, 0), R(10))
+        pygame.draw.circle(big, (240, 202, 110), at(-17, -3), R(5))
+        pygame.draw.circle(big, (140, 100, 36), at(-6, 0), R(3.5))
+        d = fx.text("ui_bold", max(8, int(11 * K * SS)), "$", (110, 74, 18))
+        p = at(-15, 0)
+        big.blit(d, (p[0] - d.get_width() / 2, p[1] - d.get_height() / 2))
+    for side, sgn in ((-1, -1), (1, 1)):                          # arms swing opposite to feet
+        hand = at(8 + sgn * stride * 0.7, side * 15)
+        _capsule(big, rim, at(-1, side * 11), hand, R(6.5))
+        _capsule(big, (52, 64, 104), at(-1, side * 11), hand, R(4.8))
+        pygame.draw.circle(big, (30, 34, 54), hand, R(4.2))
+    _capsule(big, rim, at(-2, -8), at(-2, 8), R(14))              # shoulders, glowing rim
+    _capsule(big, (26, 31, 54), at(-2, -8), at(-2, 8), R(11.6))
+    for off in (-8, -2):
+        pygame.draw.line(big, (74, 86, 128), at(off, -16), at(off, 16), int(R(2.6)))
+    pygame.draw.circle(big, (14, 17, 30), at(2, 0), R(9.6))        # beanie
+    pygame.draw.circle(big, (40, 46, 74), at(-1, -3), R(3.2))
+    _crescent(big, rim, at(2, 0), ang, R(9.7), R(5.6), 78)         # the mask
     for side in (-1, 1):
-        pygame.draw.circle(big, (255, 255, 255), at(10, side * 4.6), R(2.7))
-        pygame.draw.circle(big, (10, 12, 24), at(11.2, side * 4.6), R(1.3))
-    spr = pygame.transform.smoothscale(big, (SPR, SPR))
+        pygame.draw.circle(big, (255, 255, 255), at(7.6, side * 3.7), R(2.2))
+        pygame.draw.circle(big, (10, 12, 24), at(8.6, side * 3.7), R(1.1))
+    spr = pygame.transform.smoothscale(big, (n, n))
     _sprite_cache[key] = spr
     return spr
 
 
-def guard_sprite(ang, frame=0):
+def guard_sprite(ang, phase=0.0, moving=False):
     q, ang = _quant(ang)
-    key = ("guard", q)
+    ph = int(phase * 8) % 8 if moving else -1
+    key = ("guard", T, q, ph)
     if key in _sprite_cache:
         return _sprite_cache[key]
-    big = pygame.Surface((SPR * SS, SPR * SS), pygame.SRCALPHA)
-    at = _frame(ang)
-    R = lambda v: v * SS                                  # noqa: E731
+    n = _spr_size()
+    big = pygame.Surface((n * SS, n * SS), pygame.SRCALPHA)
+    at, R = _frame(ang)
     red = C["guard"]
-    pygame.draw.circle(big, red, at(4, -19), R(9))         # free hand
-    pygame.draw.circle(big, (52, 58, 104), at(4, -19), R(7))
-    _capsule(big, red, at(2, 16), at(18, 16), R(8))        # torch arm
-    _capsule(big, (52, 58, 104), at(2, 16), at(18, 16), R(6))
-    _capsule(big, (96, 102, 132), at(16, 16), at(31, 16), R(4.5))  # torch
-    _capsule(big, (168, 174, 198), at(30, 16), at(35, 16), R(6))
-    pygame.draw.circle(big, (255, 246, 200), at(36.5, 16), R(4.2))
-    _capsule(big, red, at(-2, -12), at(-2, 12), R(17.5))   # shoulders
-    _capsule(big, (40, 46, 88), at(-2, -12), at(-2, 12), R(15))
-    for side in (-1, 1):                                  # gold epaulettes
-        _capsule(big, (214, 168, 70), at(-5, side * 20), at(1, side * 20), R(3))
-    pygame.draw.circle(big, (255, 214, 90), at(7, -9), R(3.2))      # badge
-    _crescent(big, (12, 14, 28), at(2, 0), ang, R(18), R(11), 72)   # cap brim
-    pygame.draw.circle(big, (26, 30, 60), at(2, 0), R(13))         # cap
-    pygame.draw.circle(big, red, at(2, 0), R(13), R(2))
-    pygame.draw.circle(big, (255, 214, 90), at(10, 0), R(2.8))      # cap badge
-    pygame.draw.circle(big, (54, 60, 100), at(-1, -4), R(4))        # cap highlight
-    spr = pygame.transform.smoothscale(big, (SPR, SPR))
+    navy = (46, 54, 100)
+    stride = math.sin(ph / 8 * math.tau) * 6 if moving else 0.0
+    for side, sgn in ((-1, 1), (1, -1)):                          # boots
+        pygame.draw.circle(big, (8, 8, 14), at(1 + sgn * stride, side * 6), R(4.6))
+    hand = at(5 - stride * 0.6, -17)                              # free arm swings
+    _capsule(big, red, at(-1, -12), hand, R(7))
+    _capsule(big, navy, at(-1, -12), hand, R(5.2))
+    _capsule(big, red, at(0, 12), at(13, 13), R(7))               # torch arm
+    _capsule(big, navy, at(0, 12), at(13, 13), R(5.2))
+    _capsule(big, (90, 96, 126), at(12, 13), at(25, 13), R(3.6))  # torch
+    _capsule(big, (170, 176, 200), at(24, 13), at(28, 13), R(5))
+    pygame.draw.circle(big, (255, 248, 210), at(29.5, 13), R(3.4))
+    _capsule(big, red, at(-2, -10), at(-2, 10), R(15.2))          # shoulders, red trim
+    _capsule(big, navy, at(-2, -10), at(-2, 10), R(12.8))
+    for side in (-1, 1):
+        _capsule(big, (222, 176, 76), at(-5, side * 16.5), at(1, side * 16.5), R(2.6))
+    pygame.draw.circle(big, (255, 214, 90), at(5, -8), R(2.6))      # badge
+    _crescent(big, (10, 12, 24), at(2, 0), ang, R(14.5), R(8.5), 72)  # cap brim
+    pygame.draw.circle(big, (24, 28, 56), at(1, 0), R(10.4))
+    pygame.draw.circle(big, red, at(1, 0), R(10.4), max(1, int(R(1.8))))
+    pygame.draw.circle(big, (255, 214, 90), at(8, 0), R(2.3))
+    pygame.draw.circle(big, (56, 64, 106), at(-2, -3), R(3.2))
+    spr = pygame.transform.smoothscale(big, (n, n))
+    _sprite_cache[key] = spr
+    return spr
+
+
+def turret_sprite(ang):
+    q, ang = _quant(ang, 120)
+    key = ("turret", T, q)
+    if key in _sprite_cache:
+        return _sprite_cache[key]
+    n = _spr_size()
+    big = pygame.Surface((n * SS, n * SS), pygame.SRCALPHA)
+    at, R = _frame(ang)
+    pygame.draw.circle(big, (20, 22, 30), at(0, 0), R(13))
+    pygame.draw.circle(big, (70, 76, 96), at(0, 0), R(11))
+    _capsule(big, (40, 44, 60), at(0, 0), at(14, 0), R(7.5))
+    _capsule(big, (120, 126, 150), at(2, 0), at(14, 0), R(5.5))
+    pygame.draw.circle(big, (255, 220, 225), at(16, 0), R(4.6))
+    pygame.draw.circle(big, (90, 96, 120), at(-4, -4), R(3))
+    spr = pygame.transform.smoothscale(big, (n, n))
     _sprite_cache[key] = spr
     return spr
 
 
 def draw_gem(surf, cx, cy, scale=1.0, alpha=255):
-    k = scale
+    k = scale * K
     pts = [(-13, -4), (-7, -12), (7, -12), (13, -4), (0, 13)]
     P = [(cx + x * k, cy + y * k) for x, y in pts]
     aa_poly(surf, (*C["gold_dark"], alpha), P)
@@ -202,13 +237,14 @@ class ThiefView:
         self.a0 = self.a1 = DIR_ANGLE[cfg.S]
         self.tint, self.label, self.alpha, self.main = tint, label, alpha, main
         self.has_gold = False
-        self.bump = None              # direction vector if it bumped a wall this step
+        self.bump = None
         self.waiting = False
-        self.outcome = None           # 'caught' | 'escape' | 'timeout'
-        self.end_age = 0              # frames since it finished
+        self.outcome = None
+        self.pending_outcome = None
+        self.caught_by = None
+        self.end_age = 0
         self.outcome_step = 0
-        self.arrived = True
-        self.gold_now = False         # picked the gold this step (fires on arrival)
+        self.gold_now = False
 
 
 class GuardView:
@@ -219,13 +255,24 @@ class GuardView:
         self.cone0 = self.cone1 = frozenset()
 
 
+class SearchView:
+    def __init__(self, tile, d):
+        self.p = center(tile) if tile else None
+        self.a0 = self.a1 = DIR_ANGLE[d] if d is not None else 0.0
+        self.d1 = d if d is not None else 0
+        self.cone0 = self.cone1 = frozenset()
+
+
 # ==========================================================================
 # The renderer
 # ==========================================================================
 class Renderer:
-    def __init__(self, museum, title_sub="PHASE 1  ·  Q-LEARNING THIEF"):
+    def __init__(self, museum, title_sub="PHASE 1  ·  Q-LEARNING THIEF", tile=None):
+        global T, K
         pygame.init()
         self.m = museum
+        T = tile or self._pick_tile(museum)
+        K = T / 64
         self.bw, self.bh = museum.w * T, museum.h * T
         self.W, self.H = self.bw + cfg.SIDEBAR, self.bh
         self.screen = pygame.display.set_mode((self.W, self.H))
@@ -236,281 +283,194 @@ class Renderer:
         self.frame = 0
         self.fx = fx.FX()
         self.overlays = {"L"}
-        self.Q = None
+        self.qfunc = None
         self.visits = None
         self.curve = []
         self.curve_mark = None
+        self.cone_range = 3.65 * T
+        self.cone_half = math.radians(35)
 
-        rng = random.Random(7)
-        self.bg = self._bake_background(rng)
+        self.art = MuseumArt(museum, T)
         self.side_bg = self._bake_sidebar()
-        self.vignette = fx.vignette(self.bw, self.bh, 185)
-        self.red_vig = fx.vignette(self.bw, self.bh, 230, (200, 20, 40))
+        self.vignette = fx.vignette(self.bw, self.bh, 200)
+        self.red_vig = fx.vignette(self.bw, self.bh, 235, (200, 20, 40))
         self.shadow = self._bake_shadow()
         self.hatch_closed, self.hatch_open = self._bake_hatch()
         self.pedestal = self._bake_pedestal()
         self.footprint = self._bake_footprint()
-        self.lit_marker = self._bake_lit_marker()
+        self.lit_marker = self._bake_lit_marker(C["cone"])
+        self.search_marker = self._bake_lit_marker(C["search"])
+        self.dark_static = pygame.Surface((self.bw, self.bh), pygame.SRCALPHA)
+        self.dark_static.fill((3, 5, 14, AMBIENT))
+        self.dark_static.blit(self.art.static_light, (0, 0), special_flags=pygame.BLEND_RGBA_SUB)
 
-        # light textures
-        self.L_cone = fx.radial_light(int(CONE_RANGE), (255, 214, 130), peak=0.97, power=0.75, add=0.62)
-        self.L_thief = fx.radial_light(int(1.35 * T), C["thief"], peak=0.62, power=1.5, add=0.35)
-        self.L_ghost = fx.radial_light(int(1.0 * T), C["thief"], peak=0.30, power=1.6, add=0.25)
+        r = int(self.cone_range)
+        self.L_cone = fx.radial_light(r, (255, 214, 140), peak=0.92, power=0.9, add=0.36)
+        self.L_core = fx.radial_light(r, (255, 230, 180), peak=0.30, power=1.4, add=0.18)
+        self.L_scone = fx.radial_light(r, (255, 90, 110), peak=0.85, power=0.85, add=0.70)
+        self.L_thief = fx.radial_light(int(1.3 * T), C["thief"], peak=0.55, power=1.5, add=0.32)
+        self.L_ghost = fx.radial_light(int(1.0 * T), C["thief"], peak=0.28, power=1.6, add=0.25)
         self.L_guard = fx.radial_light(int(0.9 * T), (255, 200, 150), peak=0.40, power=1.6, add=0.25)
-        self.L_gold = fx.radial_light(int(1.55 * T), C["gold"], peak=0.70, power=1.5, add=0.30)
-        self.L_red = fx.radial_light(int(0.95 * T), C["door_locked"], peak=0.60, power=1.5, add=0.70)
-        self.L_green = fx.radial_light(int(1.6 * T), C["door_open"], peak=0.95, power=1.3, add=0.75)
-        self.L_moon = self._bake_moonlight()
-        self.L_flash = fx.radial_light(int(2.6 * T), (255, 255, 255), peak=1.0, power=1.2, add=0.9)
-        self._cone_cache_key = None
-        self._cone_poly = None
+        self.L_gold = fx.radial_light(int(1.6 * T), C["gold"], peak=0.75, power=1.5, add=0.36)
+        self.L_red = fx.radial_light(int(0.95 * T), C["door_locked"], peak=0.6, power=1.5, add=0.7)
+        self.L_green = fx.radial_light(int(1.7 * T), C["door_open"], peak=0.95, power=1.3, add=0.75)
+        self.L_neon_r = fx.radial_light(int(1.4 * T), (255, 60, 80), peak=0.6, power=1.4, add=0.6)
+        self.L_neon_g = fx.radial_light(int(1.4 * T), (60, 255, 160), peak=0.6, power=1.4, add=0.6)
+        self.L_led = fx.radial_light(int(0.6 * T), (255, 40, 60), peak=0.6, power=1.5, add=0.9)
+        self.L_flash = fx.radial_light(int(2.8 * T), (255, 255, 255), peak=1.0, power=1.2, add=0.9)
+        self._ray_cache = {}
 
+        self.zoom = 1.0
+        self.zoom_target = 1.0
+        self.focus = (self.bw / 2, self.bh / 2)
+        self.letterbox = 0.0
+        self.letter_target = 0.0
         self.new_episode([self.m.spawn], [None])
+
+    # ---- window size: fit your screen ---------------------------------------
+    @staticmethod
+    def _pick_tile(museum):
+        if cfg.TILE != "auto":
+            return int(cfg.TILE)
+        if os.environ.get("SDL_VIDEODRIVER") == "dummy":
+            return cfg.TILE_MAX
+        info = pygame.display.Info()
+        dw, dh = info.current_w or 1600, info.current_h or 900
+        t = min(cfg.TILE_MAX, int(dh * 0.88 / museum.h), int((dw * 0.96 - cfg.SIDEBAR) / museum.w))
+        return max(36, t)
 
     # ======================================================================
     # Baking (done once)
     # ======================================================================
-    def _bake_background(self, rng):
-        bg = pygame.Surface((self.bw, self.bh)).convert()
-        bg.fill(C["bg"])
-        walls = self.m.walls
-        F = 22                                                       # wall front-face height
-
-        def is_wall(x, y):
-            return (x, y) in walls or not (0 <= x < self.m.w and 0 <= y < self.m.h)
-
-        # ---- floor: marble checker with veins and grout ----
-        for (x, y) in self.m.floor:
-            r = pygame.Rect(x * T, y * T, T, T)
-            base = C["floor_a"] if (x + y) % 2 == 0 else C["floor_b"]
-            j = rng.randint(-3, 3)
-            bg.fill(tuple(max(0, min(255, v + j)) for v in base), r)
-            vein = pygame.Surface((T, T), pygame.SRCALPHA)
-            for _ in range(2):
-                pts = [(rng.uniform(0, T), rng.uniform(0, T))]
-                for _ in range(3):
-                    px, py = pts[-1]
-                    pts.append((px + rng.uniform(-22, 22), py + rng.uniform(-22, 22)))
-                pygame.draw.lines(vein, (255, 255, 255, 14), False, pts, 1)
-            bg.blit(vein, r.topleft)
-            pygame.draw.rect(bg, C["grout"], r, 1)
-
-        # ---- the red carpet along the guard's corridor ----
-        cy = 3
-        xs = [x for x in range(self.m.w) if (x, cy) not in walls]
-        x0, x1 = min(xs) * T + 6, (max(xs) + 1) * T - 6
-        car = pygame.Rect(x0, cy * T + 12, x1 - x0, T - 24)
-        pygame.draw.rect(bg, C["carpet"], car, border_radius=3)
-        pygame.draw.rect(bg, (60, 14, 28), car, 2, border_radius=3)
-        inner = car.inflate(-10, -10)
-        pygame.draw.rect(bg, C["carpet_edge"], inner, 1)
-        for x in xs:
-            cx_, cy_ = x * T + T // 2, cy * T + T // 2
-            d = 9
-            pygame.draw.polygon(bg, (150, 60, 70), [(cx_, cy_ - d), (cx_ + d, cy_), (cx_, cy_ + d), (cx_ - d, cy_)], 1)
-            pygame.draw.circle(bg, (176, 120, 70), (cx_, cy_), 2)
-
-        # ---- ambient occlusion on floor next to walls ----
-        for (x, y) in self.m.floor:
-            if is_wall(x, y - 1):
-                self._grad_strip(bg, x * T, y * T, T, 22, "down", 120)
-            if is_wall(x - 1, y):
-                self._grad_strip(bg, x * T, y * T, 12, T, "right", 70)
-            if is_wall(x + 1, y):
-                self._grad_strip(bg, x * T + T - 12, y * T, 12, T, "left", 70)
-
-        # ---- walls: 2.5D blocks with a lit top and a front face ----
-        palette = [(140, 60, 70), (60, 90, 140), (70, 120, 90), (170, 130, 60), (110, 70, 130), (40, 110, 120)]
-        for (x, y) in sorted(walls, key=lambda p: p[1]):
-            face = not is_wall(x, y + 1)
-            top_h = T - F if face else T
-            top = pygame.Rect(x * T, y * T, T, top_h)
-            bg.fill(C["wall_top"], top)
-            for _ in range(6):                                       # stone speckle
-                px, py = rng.randint(top.left, top.right - 3), rng.randint(top.top, max(top.top, top.bottom - 3))
-                pygame.draw.rect(bg, (74, 86, 130), (px, py, 2, 2))
-            if not is_wall(x, y - 1):
-                pygame.draw.line(bg, C["wall_top_hi"], (top.left, top.top), (top.right - 1, top.top), 3)
-            if not is_wall(x - 1, y):
-                pygame.draw.line(bg, C["wall_top_hi"], (top.left, top.top), (top.left, top.bottom - 1), 2)
-            if not is_wall(x + 1, y):
-                pygame.draw.line(bg, (48, 56, 90), (top.right - 1, top.top), (top.right - 1, top.bottom - 1), 2)
-            if face:
-                fr = pygame.Rect(x * T, y * T + T - F, T, F)
-                for i in range(F):
-                    col = lerp_color(C["wall_face"], C["wall_face_lo"], i / F)
-                    pygame.draw.line(bg, col, (fr.left, fr.top + i), (fr.right - 1, fr.top + i))
-                pygame.draw.line(bg, (100, 112, 160), (fr.left, fr.top), (fr.right - 1, fr.top), 1)
-                pygame.draw.line(bg, (14, 16, 30), (fr.left, fr.bottom - 2), (fr.right - 1, fr.bottom - 2), 2)
-                if rng.random() < 0.55 and 0 < x < self.m.w - 1:     # a painting!
-                    pw, ph = rng.choice([(30, 13), (22, 13), (38, 12)])
-                    pr = pygame.Rect(0, 0, pw, ph)
-                    pr.center = (fr.centerx + rng.randint(-8, 8), fr.centery - 1)
-                    pygame.draw.rect(bg, (198, 152, 64), pr.inflate(4, 4))
-                    canvas = rng.choice(palette)
-                    pygame.draw.rect(bg, canvas, pr)
-                    for _ in range(3):
-                        a = (rng.randint(pr.left, pr.right - 1), rng.randint(pr.top, pr.bottom - 1))
-                        b = (rng.randint(pr.left, pr.right - 1), rng.randint(pr.top, pr.bottom - 1))
-                        pygame.draw.line(bg, lerp_color(canvas, (255, 240, 210), rng.uniform(0.2, 0.6)), a, b, 1)
-                    # a tiny museum spotlight on the painting
-                    glowr = pygame.Surface((pw + 20, 10), pygame.SRCALPHA)
-                    pygame.draw.ellipse(glowr, (255, 230, 170, 30), glowr.get_rect())
-                    bg.blit(glowr, (pr.left - 10, pr.top - 6))
-        return bg
-
-    @staticmethod
-    def _grad_strip(surf, x, y, w, h, direction, max_a):
-        s = pygame.Surface((w, h), pygame.SRCALPHA)
-        n = h if direction in ("down", "up") else w
-        for i in range(n):
-            a = int(max_a * (1 - i / n) ** 2)
-            if direction == "down":
-                pygame.draw.line(s, (0, 0, 0, a), (0, i), (w, i))
-            elif direction == "right":
-                pygame.draw.line(s, (0, 0, 0, a), (i, 0), (i, h))
-            else:
-                pygame.draw.line(s, (0, 0, 0, a), (w - 1 - i, 0), (w - 1 - i, h))
-        surf.blit(s, (x, y))
-
     def _bake_shadow(self):
-        s = pygame.Surface((60, 26), pygame.SRCALPHA)
+        w, h = int(46 * K), int(20 * K)
+        s = pygame.Surface((w, h), pygame.SRCALPHA)
         for i in range(10):
-            a = int(14 + i * 9)
-            r = pygame.Rect(0, 0, 60 - i * 4, 26 - i * 2)
-            r.center = (30, 13)
-            pygame.draw.ellipse(s, (0, 0, 0, min(255, a)), r)
-        s.set_alpha(150)
+            r = pygame.Rect(0, 0, w - i * w // 12, h - i * h // 12)
+            r.center = (w // 2, h // 2)
+            pygame.draw.ellipse(s, (0, 0, 0, min(255, 14 + i * 9)), r)
+        s.set_alpha(160)
         return s
 
     def _bake_hatch(self):
-        size = 56
-        closed = pygame.Surface((size + 8, size + 8), pygame.SRCALPHA)
-        o = 4
-        r = pygame.Rect(o, o, size, size)
-        # hazard stripes
+        size = int(50 * K)
+        pad = int(4 * K)
+        closed = pygame.Surface((size + pad * 2, size + pad * 2), pygame.SRCALPHA)
+        r = pygame.Rect(pad, pad, size, size)
         stripes = pygame.Surface((size, size), pygame.SRCALPHA)
         stripes.fill((24, 24, 26))
-        for k in range(-size, size * 2, 12):
-            pygame.draw.polygon(stripes, (232, 180, 40), [(k, 0), (k + 6, 0), (k + 6 - size, size), (k - size, size)])
+        st = max(6, int(10 * K))
+        for kx in range(-size, size * 2, st):
+            pygame.draw.polygon(stripes, (232, 180, 40), [(kx, 0), (kx + st // 2, 0), (kx + st // 2 - size, size), (kx - size, size)])
         mask = pygame.Surface((size, size), pygame.SRCALPHA)
-        pygame.draw.rect(mask, (255, 255, 255, 255), (0, 0, size, size), border_radius=6)
-        pygame.draw.rect(mask, (0, 0, 0, 0), (7, 7, size - 14, size - 14))
+        pygame.draw.rect(mask, (255, 255, 255, 255), (0, 0, size, size), border_radius=int(6 * K))
+        b = int(6 * K)
+        pygame.draw.rect(mask, (0, 0, 0, 0), (b, b, size - 2 * b, size - 2 * b))
         stripes.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
         closed.blit(stripes, r.topleft)
-        plate = r.inflate(-14, -14)
+        plate = r.inflate(-2 * b, -2 * b)
         open_ = closed.copy()
         pygame.draw.rect(closed, (84, 90, 112), plate, border_radius=3)
-        pygame.draw.rect(closed, (120, 128, 156), plate, 1, border_radius=3)
-        for dx, dy in ((5, 5), (-6, 5), (5, -6), (-6, -6)):
-            cx = plate.left + dx if dx > 0 else plate.right + dx
-            cy = plate.top + dy if dy > 0 else plate.bottom + dy
-            aa_circle(closed, (150, 158, 186), (cx, cy), 2)
-        pygame.draw.line(closed, (40, 44, 60), (plate.left + 10, plate.centery + 6), (plate.right - 10, plate.centery + 6), 3)
-        label = fx.text("title", 13, "EXIT", (232, 180, 40))
-        closed.blit(label, (plate.centerx - label.get_width() // 2, plate.centery - 13))
-        # open: a dark hole with a green glow coming up
+        pygame.draw.rect(closed, (124, 132, 160), plate, 1, border_radius=3)
+        for cx, cy in ((plate.left + 4, plate.top + 4), (plate.right - 5, plate.top + 4),
+                       (plate.left + 4, plate.bottom - 5), (plate.right - 5, plate.bottom - 5)):
+            aa_circle(closed, (150, 158, 186), (cx, cy), max(1, 2 * K))
+        pygame.draw.line(closed, (40, 44, 60), (plate.left + 8, plate.centery + 5), (plate.right - 8, plate.centery + 5), max(2, int(3 * K)))
         hole = pygame.Surface(plate.size, pygame.SRCALPHA)
         hole.fill((4, 10, 10))
-        g = fx.radial_light(plate.w // 2, C["door_open"], peak=0.9, power=1.2, add=1.0)
-        g = pygame.transform.smoothscale(g, plate.size)
+        g = pygame.transform.smoothscale(fx.radial_light(max(4, plate.w // 2), C["door_open"], peak=0.9, power=1.2, add=1.0), plate.size)
         hole.blit(g, (0, 0), special_flags=pygame.BLEND_ADD)
         open_.blit(hole, plate.topleft)
-        for i in range(4):                                           # ladder rungs
-            y = plate.top + 6 + i * 9
-            pygame.draw.line(open_, (40, 90, 70), (plate.left + 10, y), (plate.right - 10, y), 2)
+        for i in range(4):
+            y = plate.top + int(5 * K) + i * int(8 * K)
+            pygame.draw.line(open_, (40, 100, 76), (plate.left + 8, y), (plate.right - 8, y), max(1, int(2 * K)))
         return closed, open_
 
     def _bake_pedestal(self):
-        s = pygame.Surface((64, 64), pygame.SRCALPHA)
-        pygame.draw.ellipse(s, (0, 0, 0, 90), (6, 40, 52, 18))
-        pygame.draw.rect(s, (150, 156, 176), (10, 16, 44, 36), border_radius=6)
-        pygame.draw.rect(s, (196, 200, 216), (10, 12, 44, 30), border_radius=6)
-        pygame.draw.rect(s, (226, 228, 238), (14, 15, 36, 22), border_radius=4)
-        pygame.draw.rect(s, (120, 126, 150), (10, 12, 44, 30), 1, border_radius=6)
+        k = K
+        s = pygame.Surface((int(60 * k), int(60 * k)), pygame.SRCALPHA)
+        pygame.draw.ellipse(s, (0, 0, 0, 110), (5 * k, 38 * k, 50 * k, 18 * k))
+        pygame.draw.rect(s, (110, 116, 136), (9 * k, 16 * k, 42 * k, 34 * k), border_radius=int(6 * k))
+        pygame.draw.rect(s, (186, 190, 206), (9 * k, 12 * k, 42 * k, 26 * k), border_radius=int(6 * k))
+        pygame.draw.rect(s, (220, 222, 234), (13 * k, 15 * k, 34 * k, 18 * k), border_radius=int(4 * k))
         return s
 
     def _bake_footprint(self):
-        s = pygame.Surface((22, 22), pygame.SRCALPHA)
-        pygame.draw.ellipse(s, (*C["thief"], 255), (3, 2, 6, 9))
-        pygame.draw.ellipse(s, (*C["thief"], 255), (13, 10, 6, 9))
+        s = pygame.Surface((int(20 * K), int(20 * K)), pygame.SRCALPHA)
+        pygame.draw.ellipse(s, (*C["thief"], 255), (3 * K, 2 * K, 5 * K, 8 * K))
+        pygame.draw.ellipse(s, (*C["thief"], 255), (12 * K, 9 * K, 5 * K, 8 * K))
         return s
 
-    def _bake_lit_marker(self):
+    def _bake_lit_marker(self, color):
         s = pygame.Surface((T, T), pygame.SRCALPHA)
-        s.fill((*C["cone"], 22))
-        col = (*C["cone"], 170)
-        L, i = 13, 5
+        s.fill((*color, 20))
+        col = (*color, 170)
+        L, i = int(12 * K), int(5 * K)
         for (cx, cy, sx, sy) in ((i, i, 1, 1), (T - i - 1, i, -1, 1), (i, T - i - 1, 1, -1), (T - i - 1, T - i - 1, -1, -1)):
             pygame.draw.line(s, col, (cx, cy), (cx + sx * L, cy), 2)
             pygame.draw.line(s, col, (cx, cy), (cx, cy + sy * L), 2)
         return s
 
-    def _bake_moonlight(self):
-        """Light through the skylight: four soft panes on the floor."""
-        size = int(2.4 * T)
-        s = pygame.Surface((size // 3, size // 3), pygame.SRCALPHA)
-        k = size // 3
-        pane, gap = k * 0.22, k * 0.05
-        ox, oy = k * 0.25, k * 0.25
-        for i in range(2):
-            for j in range(2):
-                x = ox + i * (pane + gap)
-                y = oy + j * (pane + gap)
-                sk = k * 0.10
-                pygame.draw.polygon(s, (255, 255, 255, 255),
-                                    [(x + sk, y), (x + pane + sk, y), (x + pane, y + pane), (x, y + pane)])
-        s = pygame.transform.smoothscale(s, (size // 6, size // 6))
-        s = pygame.transform.smoothscale(s, (size, size))
-        grad = fx.radial_light(size // 2, C["moon"], peak=0.85, power=0.8, add=0.55)
-        s.blit(grad, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
-        return s
+    def _bake_grain(self):
+        out = []
+        rng = np.random.default_rng(3)
+        hw, hh = self.bw // 2, self.bh // 2
+        for _ in range(4):
+            g = (rng.random((hw, hh)) ** 6 * 9).astype(np.uint8)
+            s = pygame.Surface((hw, hh))
+            pygame.surfarray.blit_array(s, np.stack([g] * 3, -1))
+            out.append(pygame.transform.scale(s, (self.bw, self.bh)))
+        return out
 
     def _bake_sidebar(self):
         s = pygame.Surface((cfg.SIDEBAR, self.H))
         for y in range(self.H):
-            s.fill(lerp_color((14, 19, 38), (8, 11, 24), y / self.H), (0, y, cfg.SIDEBAR, 1))
+            s.fill(lerp_color((14, 19, 38), (7, 10, 22), y / self.H), (0, y, cfg.SIDEBAR, 1))
         pygame.draw.line(s, C["panel_line"], (0, 0), (0, self.H), 2)
-        glowline = pygame.Surface((14, self.H), pygame.SRCALPHA)
+        gl = pygame.Surface((14, self.H), pygame.SRCALPHA)
         for i in range(14):
-            pygame.draw.line(glowline, (79, 195, 247, int(22 * (1 - i / 14))), (i, 0), (i, self.H))
-        s.blit(glowline, (2, 0))
+            pygame.draw.line(gl, (79, 205, 255, int(22 * (1 - i / 14))), (i, 0), (i, self.H))
+        s.blit(gl, (2, 0))
         return s
 
     # ======================================================================
     # Brain data for overlays
     # ======================================================================
-    def set_brain(self, Q=None, visits=None, curve=None, mark=None):
-        self.Q, self.visits = Q, visits
+    def set_brain(self, qfunc=None, visits=None, curve=None, mark=None):
+        self.qfunc, self.visits = qfunc, visits
         self.curve, self.curve_mark = curve or [], mark
 
     # ======================================================================
     # Episode / step lifecycle
     # ======================================================================
-    def new_episode(self, spawns, labels, tints=None, alphas=None, guard=((1, 3), cfg.E)):
+    def new_episode(self, spawns, labels, tints=None, alphas=None, snap=None):
         tints = tints or [None] * len(spawns)
         alphas = alphas or [255] * len(spawns)
         self.thieves = [ThiefView(sp, tint=tints[i], label=labels[i], alpha=alphas[i], main=(i == len(spawns) - 1))
                         for i, sp in enumerate(spawns)]
-        self.guard = GuardView(*guard)
-        self.guard.cone0 = self.guard.cone1 = self.m.cone(*guard[0], guard[1])
-        self.footprints = []                      # [x, y, angle, age_steps, tint]
+        if snap is None:
+            snap = {"guard": (4, 4), "guard_dir": cfg.E, "search_dir": cfg.N, "cone": frozenset(), "scone": frozenset()}
+        self.guard = GuardView(snap["guard"], snap["guard_dir"])
+        self.guard.cone0 = self.guard.cone1 = snap["cone"]
+        self.search = SearchView(self.m.search, snap.get("search_dir"))
+        self.search.cone0 = self.search.cone1 = snap.get("scone", frozenset())
+        self.footprints = []
         self.gold_present = True
         self.gem_fly = 0.0
-        self.gem_from = center(self.m.gold)
         self.hatch_u = 0.0
         self.hatch_target = 0.0
         self.ep_age = 0
         self.alert_age = -1
+        self.alert_pos = None
         self.caught_shake = 0
         self.timeout_age = -1
         self.danger = False
         self._deferred = None
+        self.zoom_target = 1.0
+        self.letter_target = 0.0
         self.fx.clear()
-        self._cone_cache_key = None
 
     def start_step(self, prevs, news, infos, guard_new):
-        """prevs/news: env snapshots per thief (None if that thief is finished)."""
         for th, p, n, info in zip(self.thieves, prevs, news, infos):
             if p is None:
                 continue
@@ -522,12 +482,13 @@ class Renderer:
             th.waiting = n["thief"] == p["thief"] and not info.get("bumped")
             th.gold_now = info.get("gold", False)
             th.pending_outcome = info.get("outcome")
+            th.caught_by = info.get("caught_by")
             th.outcome_step = n["steps"]
             if n["thief"] != p["thief"]:
-                self.footprints.append([*th.p0, th.a1, 0, th.tint])
+                self.footprints.append([*th.p0, th.a1, 0])
         for f in self.footprints:
             f[3] += 1
-        self.footprints = [f for f in self.footprints if f[3] < 22]
+        self.footprints = [f for f in self.footprints if f[3] < 26]
         if guard_new is not None:
             g = self.guard
             g.p0, g.a0 = g.p1, g.a1
@@ -535,16 +496,22 @@ class Renderer:
             g.a1 = DIR_ANGLE[guard_new["guard_dir"]]
             g.d1 = guard_new["guard_dir"]
             g.cone0, g.cone1 = g.cone1, guard_new["cone"]
+            sv = self.search
+            if sv.p is not None and guard_new.get("search_dir") is not None:
+                sv.a0 = sv.a1
+                sv.a1 = DIR_ANGLE[guard_new["search_dir"]]
+                sv.d1 = guard_new["search_dir"]
+                sv.cone0, sv.cone1 = sv.cone1, guard_new["scone"]
         main_new = news[-1]
         if main_new is not None:
             t = main_new["thief"]
-            cone = self.guard.cone1
-            self.danger = any((t[0] + dx, t[1] + dy) in cone for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0)))
+            lit = self.guard.cone1 | self.search.cone1
+            self.danger = any((t[0] + dx, t[1] + dy) in lit for dx, dy in cfg.DIR_VEC)
 
     def end_step(self):
-        """The tween finished: fire arrival events (gold, caught, escape, timeout)."""
         g = self.guard
         g.p0, g.a0, g.cone0 = g.p1, g.a1, g.cone1
+        self.search.a0, self.search.cone0 = self.search.a1, self.search.cone1
         for th in self.thieves:
             th.p0, th.a0 = th.p1, th.a1
             x, y = th.p1
@@ -555,307 +522,344 @@ class Renderer:
                     self.gold_present = False
                     self.gem_fly = 1.0
                     self.hatch_target = 1.0
-                    self.fx.burst(x, y - 6, 26, C["gold"], speed=5, life=36, size=3.2)
-                    self.fx.float_text("+GOLD", x, y - 44, C["gold"], size=30)
+                    self.fx.burst(x, y - 6, 30, C["gold"], speed=5 * K, life=40, size=3.2 * K)
+                    self.fx.float_text("+GOLD", x, y - 44 * K, C["gold"], size=int(30 * K))
                     hx, hy = center(self.m.exit)
-                    self.fx.float_text("HATCH UNLOCKED", hx - 30, hy - 46, C["door_open"], size=15, kind="ui_bold")
-            outcome = getattr(th, "pending_outcome", None)
-            if outcome and th.outcome is None:
-                th.outcome = outcome
+                    self.fx.float_text("HATCH UNLOCKED", hx - 40 * K, hy + 46 * K, C["door_open"], size=int(15 * K), kind="ui_bold")
+            if th.pending_outcome and th.outcome is None:
+                th.outcome = th.pending_outcome
                 th.end_age = 0
-                self._fire_outcome(th, outcome)
-        deferred = getattr(self, "_deferred", None)
-        if deferred and all(o.outcome for o in self.thieves):
+                self._fire_outcome(th, th.outcome)
+        if self._deferred and all(o.outcome for o in self.thieves):
+            main, outcome = self._deferred
             self._deferred = None
-            main, outcome = deferred
             word, col = {"caught": ("BUSTED", C["bad"]), "escape": ("CLEAN GETAWAY", C["door_open"]),
                          "timeout": ("TOO SLOW", (190, 196, 214))}[outcome]
-            self.fx.stamp = fx.Stamp(word, f"FINAL BRAIN: {outcome.upper()} ON STEP {main.outcome_step}", col, angle=-5)
+            self.fx.stamp = fx.Stamp(word, f"BEST BRAIN: {outcome.upper()} ON STEP {main.outcome_step}", col, angle=-5)
+            self.letter_target = 1.0
 
     def _fire_outcome(self, th, outcome):
         x, y = th.p1
         racing = len(self.thieves) > 1
         if th.main and racing and any(o.outcome is None for o in self.thieves):
-            # ghost race still on: small toast now, the big stamp when everyone is done
             label = {"caught": ("BUSTED", C["bad"]), "escape": ("ESCAPED!", C["door_open"]),
                      "timeout": ("TOO SLOW", C["meh"])}[outcome]
-            self.fx.float_text(label[0], x, y - 50, label[1], size=30)
-            if outcome == "escape":
-                self.fx.burst(x, y, 30, C["door_open"], speed=6, life=36, size=3, up_bias=2)
-            elif outcome == "caught":
-                self.fx.burst(x, y, 24, C["bad"], speed=5, life=30, size=3)
+            self.fx.float_text(label[0], x, y - 50 * K, label[1], size=int(30 * K))
+            self.fx.burst(x, y, 28, label[1], speed=6 * K, life=36, size=3 * K, up_bias=1.5)
             self._deferred = (th, outcome)
             return
         if outcome == "caught":
             if th.main:
                 self.alert_age = 0
-                self.caught_shake = 14
-                self.fx.shake = 13
+                self.alert_pos = "search" if th.caught_by == "searchlight" else "guard"
+                self.caught_shake = 16
+                self.fx.shake = 12 * K
                 self.fx.flash, self.fx.flash_color = 1.0, (255, 40, 60)
-                self.fx.burst(x, y, 34, C["bad"], speed=6, life=34, size=3.4)
-                self.fx.stamp = fx.Stamp("BUSTED", f"SPOTTED ON STEP {th.outcome_step}", C["bad"], angle=-7)
+                self.fx.burst(x, y, 40, C["bad"], speed=6 * K, life=36, size=3.4 * K)
+                who = "THE SEARCHLIGHT" if th.caught_by == "searchlight" else "THE GUARD"
+                self.fx.stamp = fx.Stamp("BUSTED", f"SPOTTED BY {who} ON STEP {th.outcome_step}", C["bad"], angle=-7)
+                self.zoom_target, self.focus, self.letter_target = 1.14, (x, y), 1.0
             else:
-                self.fx.burst(x, y, 14, C["bad"], speed=3, life=26, size=2.5)
+                self.fx.burst(x, y, 14, C["bad"], speed=3 * K, life=26, size=2.5 * K)
         elif outcome == "escape":
             if th.main:
                 self.fx.flash, self.fx.flash_color = 1.0, (120, 255, 190)
-                self.fx.confetti(x, y, 90, [C["door_open"], C["gold"], C["thief"], (255, 255, 255), (255, 120, 170)])
-                self.fx.burst(x, y, 40, C["door_open"], speed=7, life=40, size=3.4, up_bias=2)
-                self.fx.float_text("+10", x, y - 60, C["door_open"], size=40)
+                self.fx.confetti(x, y, 110, [C["door_open"], C["gold"], C["thief"], (255, 255, 255), (255, 120, 170)])
+                self.fx.burst(x, y, 44, C["door_open"], speed=7 * K, life=44, size=3.4 * K, up_bias=2)
+                self.fx.float_text("+10", x, y - 60 * K, C["door_open"], size=int(40 * K))
                 self.fx.stamp = fx.Stamp("CLEAN GETAWAY", f"ESCAPED IN {th.outcome_step} STEPS", C["door_open"], angle=-5)
+                self.zoom_target, self.focus, self.letter_target = 1.10, (x, y), 1.0
             else:
-                self.fx.burst(x, y, 16, C["door_open"], speed=3, life=26, size=2.5)
+                self.fx.burst(x, y, 16, C["door_open"], speed=3 * K, life=26, size=2.5 * K)
         elif outcome == "timeout" and th.main:
             self.timeout_age = 0
             self.fx.stamp = fx.Stamp("TOO SLOW", "THE SUN CAME UP", (190, 196, 214), angle=-4)
+            self.letter_target = 1.0
 
     def tick(self):
-        """Advance frame-based animations (independent of the step tween)."""
         self.frame += 1
         self.ep_age += 1
         self.fx.update()
-        self.gem_fly = max(0.0, self.gem_fly - 1 / 14)
-        self.hatch_u += (self.hatch_target - self.hatch_u) * 0.10
+        self.gem_fly = max(0.0, self.gem_fly - 1 / 16)
+        self.hatch_u += (self.hatch_target - self.hatch_u) * 0.08
         if self.alert_age >= 0:
             self.alert_age += 1
         if self.timeout_age >= 0:
             self.timeout_age += 1
         self.caught_shake = max(0, self.caught_shake - 1)
+        self.zoom += (self.zoom_target - self.zoom) * 0.06
+        self.letterbox += (self.letter_target - self.letterbox) * 0.08
         for th in self.thieves:
             if th.outcome:
                 th.end_age += 1
 
     # ======================================================================
-    # Flashlight raycast
+    # Raycast lights
     # ======================================================================
     def _is_wall_px(self, x, y):
-        return (int(x // T), int(y // T)) in self.m.walls or x < 0 or y < 0 or x >= self.bw or y >= self.bh
+        if x < 0 or y < 0 or x >= self.bw or y >= self.bh:
+            return True
+        return (int(x // T), int(y // T)) in self.m.walls
 
-    def _cast(self, ox, oy, ang):
+    def _cast(self, ox, oy, ang, rng):
+        """Distance from (ox, oy) to the first wall along `ang` (grid DDA: hop
+        from tile edge to tile edge instead of creeping pixel by pixel)."""
         dx, dy = math.cos(ang), math.sin(ang)
-        step = 6.0
-        d = 0.0
-        while d < CONE_RANGE:
-            nd = d + step
-            if self._is_wall_px(ox + dx * nd, oy + dy * nd):
-                lo, hi = d, nd                           # refine the hit point
-                for _ in range(4):
-                    mid = (lo + hi) / 2
-                    if self._is_wall_px(ox + dx * mid, oy + dy * mid):
-                        hi = mid
-                    else:
-                        lo = mid
-                return lo + 2
-            d = nd
-        return CONE_RANGE
+        tx, ty = int(ox // T), int(oy // T)
+        step_x = 1 if dx > 0 else -1
+        step_y = 1 if dy > 0 else -1
+        inv_x = abs(T / dx) if abs(dx) > 1e-9 else 1e18
+        inv_y = abs(T / dy) if abs(dy) > 1e-9 else 1e18
+        next_x = ((tx + (step_x > 0)) * T - ox) / dx if abs(dx) > 1e-9 else 1e18
+        next_y = ((ty + (step_y > 0)) * T - oy) / dy if abs(dy) > 1e-9 else 1e18
+        walls, W, H = self.m.walls, self.m.w, self.m.h
+        while True:
+            if next_x < next_y:
+                d = next_x
+                tx += step_x
+                next_x += inv_x
+            else:
+                d = next_y
+                ty += step_y
+                next_y += inv_y
+            if d >= rng:
+                return rng
+            if not (0 <= tx < W and 0 <= ty < H) or (tx, ty) in walls:
+                return d + 2 * K
 
-    def _cone_polygon(self, ox, oy, ang):
-        key = (round(ox, 1), round(oy, 1), round(ang, 3))
-        if key != self._cone_cache_key:
-            n = 70
-            pts = [(ox, oy)]
-            for i in range(n):
-                a = ang - CONE_HALF + 2 * CONE_HALF * i / (n - 1)
-                d = self._cast(ox, oy, a)
-                pts.append((ox + math.cos(a) * d, oy + math.sin(a) * d))
-            self._cone_cache_key, self._cone_poly = key, pts
-        return self._cone_poly
+    def _rays(self, ox, oy, ang, half, rng, n, skip_self=False):
+        key = (round(ox, 1), round(oy, 1), round(ang, 3), round(half, 3), n)
+        hit = self._ray_cache.get(key)
+        if hit is not None:
+            return hit
+        if len(self._ray_cache) > 400:
+            self._ray_cache.clear()
+        pts = [(ox, oy)]
+        start = T * 0.45 if skip_self else 0.0
+        for i in range(n):
+            a = ang - half + 2 * half * i / (n - 1)
+            if skip_self:      # a turret sits on a blocking tile: start the ray outside it
+                sx, sy = ox + math.cos(a) * start, oy + math.sin(a) * start
+                d = start + self._cast(sx, sy, a, rng - start)
+            else:
+                d = self._cast(ox, oy, a, rng)
+            pts.append((ox + math.cos(a) * d, oy + math.sin(a) * d))
+        self._ray_cache[key] = pts
+        return pts
 
-    def _cone_light(self, ox, oy, ang, intensity):
-        R = int(CONE_RANGE)
-        full = pygame.Surface((2 * R, 2 * R), pygame.SRCALPHA)
-        poly = [(x - ox + R, y - oy + R) for x, y in self._cone_polygon(ox, oy, ang)]
-        aa_poly(full, (255, 255, 255, 255), poly)
-        # soft penumbra: shrink then grow (a cheap blur)
-        mask = pygame.transform.smoothscale(full, (R // 2, R // 2))
-        mask = pygame.transform.smoothscale(mask, (R, R))
-        mask = pygame.transform.smoothscale(mask, (2 * R, 2 * R))
-        mask.blit(self.L_cone, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
-        k = int(255 * intensity)
-        mask.fill((k, k, k, k), special_flags=pygame.BLEND_RGBA_MULT)
+    def _beam(self, ox, oy, ang, tex, core_tex, intensity, skip_self=False):
+        """A soft raycast beam with a brighter core, premultiplied, size 2R x 2R.
+        The polygon is drawn small and smooth-scaled up: that IS the soft penumbra."""
+        R = int(self.cone_range)
+        q = max(8, R // 2)
+        f = q / (2 * R)
+        small = pygame.Surface((q, q), pygame.SRCALPHA)
+        poly = [((x - ox + R) * f, (y - oy + R) * f) for x, y in self._rays(ox, oy, ang, self.cone_half, self.cone_range, 56, skip_self)]
+        aa_poly(small, (255, 255, 255, 255), poly)
+        if core_tex is not None:
+            cpoly = [((x - ox + R) * f, (y - oy + R) * f) for x, y in self._rays(ox, oy, ang, self.cone_half * 0.38, self.cone_range, 20, skip_self)]
+            core = pygame.Surface((q, q), pygame.SRCALPHA)
+            aa_poly(core, (255, 255, 255, 255), cpoly)
+        mask = pygame.transform.smoothscale(small, (2 * R, 2 * R))
+        mask.blit(tex, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+        if core_tex is not None:
+            core = pygame.transform.smoothscale(core, (2 * R, 2 * R))
+            core.blit(core_tex, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+            mask.blit(core, (0, 0), special_flags=pygame.BLEND_RGBA_ADD)
+        v = int(255 * max(0, min(1, intensity)))
+        if v < 255:
+            mask.fill((v, v, v, v), special_flags=pygame.BLEND_RGBA_MULT)
         return mask
 
     # ======================================================================
     # Drawing
     # ======================================================================
-    def _tween(self, t):
-        return smoothstep(t)
-
     def draw(self, t, hud, fade=0.0, intro=None):
-        """t = progress through the current step's tween, 0..1."""
         if intro is not None:
             self._draw_intro(intro)
             return
         b = self.board
-        e = self._tween(t)
-        b.blit(self.bg, (0, 0))
+        e = smoothstep(t)
+        b.blit(self.art.bg, (0, 0))
 
-        # ---- props ----------------------------------------------------------
+        # ---- floor props ----------------------------------------------------
         self._draw_hatch(b)
-        self._draw_rope(b)
-        ped = self.pedestal
         gx_, gy_ = center(self.m.gold)
-        b.blit(ped, (gx_ - 32, gy_ - 30))
-        bob = math.sin(self.frame * 0.06) * 2.5
-        for fxp, fyp, fa, age, tint in self.footprints:
+        b.blit(self.pedestal, (gx_ - self.pedestal.get_width() / 2, gy_ - 30 * K))
+        for fxp, fyp, fa, age in self.footprints:
             spr = pygame.transform.rotate(self.footprint, -math.degrees(fa) - 90)
-            spr.set_alpha(int(150 * (1 - age / 22)))
+            spr.set_alpha(int(140 * (1 - age / 26)))
             b.blit(spr, (fxp - spr.get_width() / 2, fyp - spr.get_height() / 2))
 
-        # ---- characters -----------------------------------------------------
+        # ---- where is everyone this frame? -----------------------------------
         g = self.guard
-        gpx = lerp(g.p0[0], g.p1[0], e)
-        gpy = lerp(g.p0[1], g.p1[1], e)
-        gang = lerp_angle(g.a0, g.a1, ease_out_cubic(t * 1.4))
-        gbob = math.sin(self.frame * 0.1 + 1.6) * 1.5
+        gpx, gpy = lerp(g.p0[0], g.p1[0], e), lerp(g.p0[1], g.p1[1], e)
+        gang = lerp_angle(g.a0, g.a1, ease_out_cubic(min(1, t * 1.3)))
+        g_moving = g.p0 != g.p1 and t < 1
+        sv = self.search
+        sang = lerp_angle(sv.a0, sv.a1, smoothstep(min(1, t * 1.1))) if sv.p else 0
         thief_draws = []
         for th in self.thieves:
-            x = lerp(th.p0[0], th.p1[0], e)
-            y = lerp(th.p0[1], th.p1[1], e)
+            x, y = lerp(th.p0[0], th.p1[0], e), lerp(th.p0[1], th.p1[1], e)
             if th.bump is not None:
-                k = math.sin(math.pi * min(1, t)) * 9
-                x += th.bump[0] * k
-                y += th.bump[1] * k
-            ang = lerp_angle(th.a0, th.a1, ease_out_cubic(t * 1.6))
-            y += math.sin(self.frame * 0.1) * 2
+                kk = math.sin(math.pi * min(1, t)) * 9 * K
+                x += th.bump[0] * kk
+                y += th.bump[1] * kk
+            ang = lerp_angle(th.a0, th.a1, ease_out_cubic(min(1, t * 1.6)))
+            moving = th.p0 != th.p1 and t < 1
             scale, alpha = 1.0, th.alpha
-            if self.ep_age < 26:                                         # dropping in on the rope
-                k = ease_out_back(self.ep_age / 26, 1.4)
-                scale = lerp(1.9, 1.0, k)
+            if self.ep_age < 30:                                    # dropping in on the rope
+                kk = ease_out_back(self.ep_age / 30, 1.4)
+                scale = lerp(2.0, 1.0, kk)
                 alpha = int(th.alpha * min(1, self.ep_age / 10))
             if th.outcome == "escape":
-                k = min(1, th.end_age / 22)
-                scale *= 1 - ease_out_cubic(k)
-                ang += k * 6
+                kk = min(1, th.end_age / 26)
+                scale *= 1 - ease_in_cubic(kk)
+                ang += kk * 7
             if th.outcome == "caught" and not th.main:
                 alpha = int(alpha * max(0.0, 1 - th.end_age / 40))
             if th.main and self.caught_shake > 0:
-                x += math.sin(self.caught_shake * 2.1) * 4
-            thief_draws.append((th, x, y, ang, scale, alpha))
+                x += math.sin(self.caught_shake * 2.1) * 4 * K
+            thief_draws.append((th, x, y, ang, scale, alpha, moving, t))
             if scale > 0.05 and alpha > 5:
-                b.blit(self.shadow, (x - 30 + 4, y - 13 + 20))
-        b.blit(self.shadow, (gpx - 30 + 4, gpy - 13 + 22))
+                b.blit(self.shadow, (x - self.shadow.get_width() / 2 + 3 * K, y - self.shadow.get_height() / 2 + 16 * K))
+        b.blit(self.shadow, (gpx - self.shadow.get_width() / 2 + 3 * K, gpy - self.shadow.get_height() / 2 + 17 * K))
 
         # ---- lighting ---------------------------------------------------------
         flicker = 0.93 + 0.045 * math.sin(self.frame * 0.13) + 0.025 * math.sin(self.frame * 0.71 + 1.3)
         lights = []
-        mx, my = center(self.m.spawn)
-        lights.append((self.L_moon, mx + 10, my + 12, 1.0))
         if self.gold_present:
-            lights.append((self.L_gold, gx_, gy_ - 6, 0.85 + 0.15 * math.sin(self.frame * 0.06)))
+            lights.append((self.L_gold, gx_, gy_ - 6 * K, 0.85 + 0.15 * math.sin(self.frame * 0.06)))
         hx, hy = center(self.m.exit)
-        lamp = (hx + 24, hy - 24)
+        lamp = (hx + 22 * K, hy - 22 * K)
         lights.append((self.L_red, *lamp, (1 - self.hatch_u) * (0.75 + 0.25 * math.sin(self.frame * 0.15))))
         lights.append((self.L_green, hx, hy, self.hatch_u))
-        for th, x, y, ang, scale, alpha in thief_draws:
+        neon = getattr(self.art, "neon_rect", None)
+        neon_on = self._neon_level()
+        if neon:
+            lights.append((self.L_neon_r, neon.centerx, neon.bottom + 20 * K, (1 - self.hatch_u) * neon_on))
+            lights.append((self.L_neon_g, neon.centerx, neon.bottom + 20 * K, self.hatch_u * neon_on))
+        for th, x, y, ang, scale, alpha, mv, _ in thief_draws:
             if scale > 0.05 and alpha > 5:
                 lights.append((self.L_thief if th.main else self.L_ghost, x, y, alpha / 255 * min(1, scale)))
         lights.append((self.L_guard, gpx, gpy, 1.0))
+        if sv.p:
+            led_on = (self.frame // 18) % 2 == 0
+            lights.append((self.L_led, sv.p[0], sv.p[1], 0.9 if led_on else 0.35))
         if self.fx.flash > 0.05:
-            main = thief_draws[-1]
-            lights.append((self.L_flash, main[1], main[2], self.fx.flash * 0.8))
-        cone_mask = self._cone_light(gpx, gpy, gang, flicker)
-        R = int(CONE_RANGE)
+            m_ = thief_draws[-1]
+            lights.append((self.L_flash, m_[1], m_[2], self.fx.flash * 0.8))
+        R = int(self.cone_range)
+        beams = [(self._beam(gpx, gpy, gang, self.L_cone, self.L_core, flicker), gpx, gpy)]
+        if sv.p:
+            sweep = 0.92 + 0.08 * math.sin(self.frame * 0.4)
+            beams.append((self._beam(sv.p[0], sv.p[1], sang, self.L_scone, None, sweep, skip_self=True), *sv.p))
 
-        self.dark.fill((3, 5, 16, AMBIENT))
+        self.dark = self.dark_static.copy()
         scaled = []
-        for surf, cx, cy, k in lights:
-            if k <= 0.01:
+        for surf, cx, cy, kk in lights:
+            if kk <= 0.01:
                 continue
-            if k < 0.99:
+            if kk < 0.99:
                 surf = surf.copy()
-                v = int(255 * max(0, min(1, k)))
+                v = int(255 * max(0, min(1, kk)))
                 surf.fill((v, v, v, v), special_flags=pygame.BLEND_RGBA_MULT)
             pos = (cx - surf.get_width() / 2, cy - surf.get_height() / 2)
             scaled.append((surf, pos))
             self.dark.blit(surf, pos, special_flags=pygame.BLEND_RGBA_SUB)
-        self.dark.blit(cone_mask, (gpx - R, gpy - R), special_flags=pygame.BLEND_RGBA_SUB)
+        for surf, cx, cy in beams:
+            self.dark.blit(surf, (cx - R, cy - R), special_flags=pygame.BLEND_RGBA_SUB)
         b.blit(self.dark, (0, 0))
+        b.blit(self.art.static_light, (0, 0), special_flags=pygame.BLEND_ADD)
         for surf, pos in scaled:
             b.blit(surf, pos, special_flags=pygame.BLEND_ADD)
-        b.blit(cone_mask, (gpx - R, gpy - R), special_flags=pygame.BLEND_ADD)
+        for surf, cx, cy in beams:
+            b.blit(surf, (cx - R, cy - R), special_flags=pygame.BLEND_ADD)
+        for piece, pos in self.art.glow_pieces:
+            b.blit(piece, pos)
 
         # ---- overlays -------------------------------------------------------
         if "V" in self.overlays and self.visits is not None:
             self._draw_visits(b)
-        if "H" in self.overlays and self.Q is not None and self.thieves[-1].outcome is None:
-            self._draw_values(b)
-        if "P" in self.overlays and self.Q is not None and self.thieves[-1].outcome is None:
-            self._draw_policy(b)
+        state = hud.get("state")
+        if self.qfunc is not None and state is not None and self.thieves[-1].outcome is None:
+            if "H" in self.overlays:
+                self._draw_values(b, state)
+            if "P" in self.overlays:
+                self._draw_policy(b, state)
         if "L" in self.overlays:
-            for tile in g.cone1 | g.cone0:
-                a = (e if tile in g.cone1 else 0) + ((1 - e) if tile in g.cone0 else 0)
-                a = min(1.0, a)
-                if a > 0.02:
-                    self.lit_marker.set_alpha(int(255 * a))
-                    b.blit(self.lit_marker, (tile[0] * T, tile[1] * T))
+            for cone0, cone1, mk in ((g.cone0, g.cone1, self.lit_marker), (sv.cone0, sv.cone1, self.search_marker)):
+                for tile in cone1 | cone0:
+                    a = min(1.0, (e if tile in cone1 else 0) + ((1 - e) if tile in cone0 else 0))
+                    if a > 0.02:
+                        mk.set_alpha(int(255 * a))
+                        b.blit(mk, (tile[0] * T, tile[1] * T))
 
-
-        # ---- gem + characters go on top of the lighting so they always read clearly ----
+        # ---- gem, rope, characters, turret, neon ------------------------------
+        bob = math.sin(self.frame * 0.06) * 2.5 * K
         if self.gold_present:
-            draw_gem(b, gx_, gy_ - 6 + bob, 1.15)
-        for th, x, y, ang, scale, alpha in thief_draws:
+            self._draw_god_rays(b, gx_, gy_ - 6 * K + bob)
+            draw_gem(b, gx_, gy_ - 6 * K + bob, 1.15)
+        self._draw_rope(b)
+        for th, x, y, ang, scale, alpha, moving, tt in thief_draws:
             if scale <= 0.05 or alpha <= 5:
                 continue
-            spr = thief_sprite(ang, th.has_gold, th.tint, self.frame)
+            spr = thief_sprite(ang, th.has_gold, th.tint, tt, moving)
             if scale != 1.0:
                 spr = pygame.transform.rotozoom(spr, 0, scale)
             if alpha < 255:
+                spr = spr.copy()
                 spr.set_alpha(alpha)
-            b.blit(spr, (x - spr.get_width() / 2, y - spr.get_height() / 2))
-        gspr = guard_sprite(gang, self.frame)
-        b.blit(gspr, (gpx - SC, gpy - SC + gbob))
-        if self.gem_fly > 0:                                         # gem flying into the bag
-            main = thief_draws[-1]
-            k = ease_out_cubic(1 - self.gem_fly)
-            draw_gem(b, lerp(gx_, main[1], k), lerp(gy_ - 6, main[2], k), 1.15 * (1 - k * 0.8))
+            b.blit(spr, (x - spr.get_width() / 2, y - spr.get_height() / 2 + math.sin(self.frame * 0.1) * 1.2 * K))
+        gspr = guard_sprite(gang, t, g_moving)
+        b.blit(gspr, (gpx - gspr.get_width() / 2, gpy - gspr.get_height() / 2))
+        if sv.p:
+            tspr = turret_sprite(sang)
+            b.blit(tspr, (sv.p[0] - tspr.get_width() / 2, sv.p[1] - tspr.get_height() / 2))
+            if (self.frame // 18) % 2 == 0:
+                aa_circle(b, (255, 60, 70), (sv.p[0] - 5 * K, sv.p[1] + 5 * K), max(2, 2.5 * K))
+        if self.gem_fly > 0:
+            m_ = thief_draws[-1]
+            kk = ease_out_cubic(1 - self.gem_fly)
+            draw_gem(b, lerp(gx_, m_[1], kk), lerp(gy_ - 6 * K, m_[2], kk), 1.15 * (1 - kk * 0.8))
+        if neon:
+            self._draw_neon(b, neon, neon_on)
 
-        # dust motes drifting in the beam
-        if random.random() < 0.7:
-            poly = self._cone_poly
-            if poly:
-                a = gang + random.uniform(-CONE_HALF, CONE_HALF) * 0.85
-                d = random.uniform(0.25, 0.9) * CONE_RANGE
-                px, py = gpx + math.cos(a) * d, gpy + math.sin(a) * d
-                if not self._is_wall_px(px, py):
-                    self.fx.mote(px, py, (255, 226, 160))
-        self._draw_sparkles(b, gx_, gy_ - 6 + bob)
+        if random.random() < 0.8:                                  # dust motes in the torch beam
+            a = gang + random.uniform(-self.cone_half, self.cone_half) * 0.85
+            d = random.uniform(0.25, 0.9) * self.cone_range
+            px, py = gpx + math.cos(a) * d, gpy + math.sin(a) * d
+            if not self._is_wall_px(px, py):
+                self.fx.mote(px, py, (255, 226, 160))
+        self._draw_sparkles(b, gx_, gy_ - 6 * K + bob)
         self.fx.draw_additive(b)
 
-        main_draw = thief_draws[-1]
-        mth = main_draw[0]
-        if self.danger and mth.outcome is None and self.ep_age > 26:
-            pulse = (math.sin(self.frame * 0.22) + 1) / 2
-            r = 30 + pulse * 5
-            ring = pygame.Surface((90, 90), pygame.SRCALPHA)
-            for w, a in ((7, 50), (3, 210)):
-                pygame.draw.circle(ring, (*C["danger"], int(a * (0.55 + 0.45 * pulse))), (45, 45), int(r), w)
-            b.blit(ring, (main_draw[1] - 45, main_draw[2] - 45))
-        for th, x, y, ang, scale, alpha in thief_draws:
-            if th.waiting and th.outcome is None and th.main and t < 1.5:
-                self._draw_wait_bubble(b, x, y - 40)
+        # ---- rings, bubbles, labels, alert ----------------------------------
+        m_ = thief_draws[-1]
+        if self.danger and m_[0].outcome is None and self.ep_age > 30:
+            pulse = (math.sin(self.frame * 0.2) + 1) / 2
+            rr = (27 + pulse * 5) * K
+            ring = pygame.Surface((int(90 * K), int(90 * K)), pygame.SRCALPHA)
+            c0 = ring.get_width() // 2
+            for w_, a_ in ((int(7 * K), 50), (max(2, int(3 * K)), 210)):
+                pygame.draw.circle(ring, (*C["danger"], int(a_ * (0.55 + 0.45 * pulse))), (c0, c0), int(rr), w_)
+            b.blit(ring, (m_[1] - c0, m_[2] - c0))
+        for th, x, y, ang, scale, alpha, mv, _ in thief_draws:
+            if th.waiting and th.outcome is None and th.main and self.ep_age > 30:
+                self._draw_wait_bubble(b, x, y - 40 * K)
             if th.label and th.outcome != "escape":
-                self._draw_label(b, th.label, x, y - 44, th.tint or C["thief"], alpha)
-        if self.alert_age >= 0:                                      # the guard's "!" alert badge
-            k = ease_out_back(min(1, self.alert_age / 12), 2.6)
-            if not hasattr(self, "_alert_spr"):
-                a = pygame.Surface((96, 96), pygame.SRCALPHA)
-                pygame.draw.circle(a, (255, 230, 120), (48, 48), 42)
-                pygame.draw.circle(a, (230, 40, 60), (48, 48), 36)
-                pygame.draw.polygon(a, (230, 40, 60), [(30, 80), (48, 94), (52, 78)])
-                ex = fx.text("title", 56, "!", (255, 255, 255))
-                a.blit(ex, (48 - ex.get_width() / 2, 46 - ex.get_height() / 2))
-                self._alert_spr = pygame.transform.smoothscale(a, (40, 40))
-            spr = pygame.transform.rotozoom(self._alert_spr, math.sin(self.alert_age * 0.3) * 8 * max(0, 1 - self.alert_age / 40), max(0.01, k))
-            b.blit(spr, (gpx - spr.get_width() / 2 + 18, gpy - 46 - spr.get_height() / 2))
+                self._draw_label(b, th.label, x, y - 44 * K, th.tint or C["thief"], alpha)
+        if self.alert_age >= 0:
+            self._draw_alert(b, (gpx, gpy) if self.alert_pos == "guard" else sv.p)
 
         self.fx.draw_normal(b)
 
-        # ---- screen effects -------------------------------------------------
+        # ---- post-processing --------------------------------------------------
+        self._bloom(b)
         b.blit(self.vignette, (0, 0))
         if self.alert_age >= 0:
-            pulse = (math.sin(self.alert_age * 0.18) + 1) / 2
-            self.red_vig.set_alpha(int(110 + 120 * pulse))
+            pulse = (math.sin(self.alert_age * 0.16) + 1) / 2
+            self.red_vig.set_alpha(int(100 + 130 * pulse))
             b.blit(self.red_vig, (0, 0))
         if self.timeout_age >= 0:
             grey = pygame.Surface((self.bw, self.bh), pygame.SRCALPHA)
@@ -865,21 +869,68 @@ class Renderer:
             fl = pygame.Surface((self.bw, self.bh), pygame.SRCALPHA)
             fl.fill((*self.fx.flash_color, int(55 * self.fx.flash)))
             b.blit(fl, (0, 0))
-        self.fx.draw_texts(b)
+        out = self._camera(b)
+        self.fx.draw_texts(out)
         if self.fx.stamp:
-            self.fx.stamp.draw(b, self.bw / 2, self.bh / 2 - 20)
+            self.fx.stamp.draw(out, self.bw / 2, self.bh / 2 - 20 * K)
+        if self.letterbox > 0.01:
+            hbar = int(self.bh * 0.075 * self.letterbox)
+            out.fill((0, 0, 0), (0, 0, self.bw, hbar))
+            out.fill((0, 0, 0), (0, self.bh - hbar, self.bw, hbar))
+        self._draw_badge(out, hud.get("badge"))
         if fade > 0:
             blk = pygame.Surface((self.bw, self.bh))
-            blk.fill((0, 0, 0))
             blk.set_alpha(int(255 * min(1, fade)))
-            b.blit(blk, (0, 0))
-
+            out.blit(blk, (0, 0))
         ox, oy = self.fx.shake_offset()
         self.screen.fill((0, 0, 0))
-        self.screen.blit(b, (ox, oy))
+        self.screen.blit(out, (ox, oy))
         self._draw_sidebar(hud)
 
+    # ---- post ---------------------------------------------------------------
+    def _bloom(self, b):
+        """Bright things bleed light: shrink, keep only the brightest, blur, add back."""
+        q = pygame.transform.smoothscale(b, (self.bw // 4, self.bh // 4))
+        q.fill((120, 120, 120), special_flags=pygame.BLEND_RGB_SUB)
+        e8 = pygame.transform.smoothscale(q, (self.bw // 12, self.bh // 12))
+        q = pygame.transform.smoothscale(e8, (self.bw // 4, self.bh // 4))
+        q.fill((210, 200, 190), special_flags=pygame.BLEND_RGB_MULT)
+        b.blit(pygame.transform.smoothscale(q, (self.bw, self.bh)), (0, 0), special_flags=pygame.BLEND_RGB_ADD)
+
+    def _camera(self, b):
+        if self.zoom < 1.003:
+            return b
+        z = self.zoom
+        w, h = self.bw / z, self.bh / z
+        fx_, fy_ = self.focus
+        x = min(max(0, fx_ - w / 2), self.bw - w)
+        y = min(max(0, fy_ - h / 2), self.bh - h)
+        sub = b.subsurface(pygame.Rect(int(x), int(y), int(w), int(h)))
+        return pygame.transform.smoothscale(sub, (self.bw, self.bh))
+
     # ---- small board pieces ----------------------------------------------
+    def _neon_level(self):
+        if self.hatch_u > 0.5:
+            return 1.0
+        f = self.frame % 240
+        return 0.25 if f in (37, 38, 41, 150) else 1.0          # an occasional buzz-flicker
+
+    def _draw_neon(self, b, rect, level):
+        col = lerp_color((255, 70, 90), (70, 255, 170), self.hatch_u)
+        word = "EXIT" if self.hatch_u > 0.5 else "LOCKED"
+        size = max(9, int(rect.h * (1.1 if word == "EXIT" else 0.78)))
+        white = fx.text("title", size, word, (255, 255, 255))
+        tint = fx.text("title", size, word, col)
+        x, y = rect.centerx - white.get_width() / 2, rect.centery - white.get_height() / 2
+        if level > 0.5:
+            g = fx.glow(tint, max(3, int(5 * K)), 2)
+            b.blit(g, (x - (g.get_width() - white.get_width()) / 2, y - (g.get_height() - white.get_height()) / 2), special_flags=pygame.BLEND_ADD)
+        b.blit(tint, (x, y))
+        if level > 0.5:
+            w2 = white.copy()
+            w2.set_alpha(120)
+            b.blit(w2, (x, y))
+
     def _draw_hatch(self, b):
         hx, hy = center(self.m.exit)
         u = self.hatch_u
@@ -888,115 +939,152 @@ class Renderer:
         if u < 0.98:
             b.blit(cl, pos)
         if u > 0.02:
-            op = op.copy()
-            op.set_alpha(int(255 * u))
-            b.blit(op, pos)
-            lid_h = int(20 * u)                                       # lid flipping up
-            lid = pygame.Rect(0, 0, 44, max(2, lid_h))
-            lid.midbottom = (hx, hy - 22)
+            o = op.copy()
+            o.set_alpha(int(255 * u))
+            b.blit(o, pos)
+            lid = pygame.Rect(0, 0, int(40 * K), max(2, int(18 * K * u)))
+            lid.midbottom = (hx, hy - 22 * K)
             pygame.draw.rect(b, (70, 76, 98), lid, border_radius=3)
             pygame.draw.rect(b, (120, 128, 156), lid, 1, border_radius=3)
-        lamp = (hx + 24, hy - 24)
-        col = lerp_color(C["door_locked"], C["door_open"], u)
-        aa_circle(b, (20, 22, 30), lamp, 6)
-        aa_circle(b, col, lamp, 4)
+        lamp = (hx + 22 * K, hy - 22 * K)
+        aa_circle(b, (20, 22, 30), lamp, 6 * K)
+        aa_circle(b, lerp_color(C["door_locked"], C["door_open"], u), lamp, 4 * K)
 
     def _draw_rope(self, b):
         sx, sy = center(self.m.spawn)
-        sway = math.sin(self.frame * 0.035) * 2.5
-        top = (sx, sy - T / 2 - 6)
-        bot = (sx + sway, sy - 6)
-        pygame.draw.line(b, (90, 64, 40), top, bot, 4)
-        pygame.draw.line(b, (160, 120, 80), (top[0] - 1, top[1]), (bot[0] - 1, bot[1]), 1)
+        sway = math.sin(self.frame * 0.035) * 2.5 * K
+        top = (sx, sy - T / 2 - 8 * K)
+        bot = (sx + sway, sy - 4 * K)
+        pygame.draw.line(b, (90, 64, 40), top, bot, max(2, int(4 * K)))
+        pygame.draw.line(b, (170, 128, 84), (top[0] - 1, top[1]), (bot[0] - 1, bot[1]), 1)
         for i in range(1, 5):
-            k = i / 5
-            p = (lerp(top[0], bot[0], k), lerp(top[1], bot[1], k))
+            p = (lerp(top[0], bot[0], i / 5), lerp(top[1], bot[1], i / 5))
             pygame.draw.line(b, (60, 42, 26), (p[0] - 2, p[1] - 2), (p[0] + 2, p[1] + 1), 1)
-        aa_circle(b, (120, 88, 56), bot, 4)
+        aa_circle(b, (120, 88, 56), bot, 4 * K)
+
+    def _draw_god_rays(self, b, cx, cy):
+        if not hasattr(self, "_rays_spr"):
+            n = int(3.2 * T)
+            s = pygame.Surface((n, n))
+            s.fill((0, 0, 0))
+            c = n / 2
+            for i in range(10):
+                a = i / 10 * math.tau
+                w = 0.07 + 0.05 * (i % 3)
+                pts = [(c, c), (c + math.cos(a - w) * c, c + math.sin(a - w) * c), (c + math.cos(a + w) * c, c + math.sin(a + w) * c)]
+                pygame.draw.polygon(s, (70, 56, 20), pts)
+            s = pygame.transform.smoothscale(pygame.transform.smoothscale(s, (n // 6, n // 6)), (n, n))
+            fade = fx.radial_light(n // 2, (255, 255, 255), peak=1.0, power=1.4, add=1.0)
+            s.blit(fade, (0, 0), special_flags=pygame.BLEND_RGB_MULT)
+            self._rays_spr = s
+        r = pygame.transform.rotate(self._rays_spr, self.frame * 0.25)
+        b.blit(r, (cx - r.get_width() / 2, cy - r.get_height() / 2), special_flags=pygame.BLEND_RGB_ADD)
 
     def _draw_sparkles(self, b, cx, cy):
         if not self.gold_present:
             return
         for i, (ox, oy) in enumerate(((-16, -14), (15, -8), (6, 14), (-12, 10))):
-            k = (math.sin(self.frame * 0.09 + i * 1.9) + 1) / 2
-            k = k ** 3
+            k = ((math.sin(self.frame * 0.09 + i * 1.9) + 1) / 2) ** 3
             if k < 0.05:
                 continue
-            L = 3 + 8 * k
+            L = (3 + 8 * k) * K
             col = (int(255 * k), int(230 * k), int(150 * k))
-            x, y = cx + ox, cy + oy
+            x, y = cx + ox * K, cy + oy * K
             pygame.draw.line(b, col, (x - L, y), (x + L, y), 1)
             pygame.draw.line(b, col, (x, y - L), (x, y + L), 1)
-            pygame.draw.circle(b, (255, 250, 220), (int(x), int(y)), 1)
 
     def _draw_wait_bubble(self, b, x, y):
-        w, h = 34, 18
-        bub = pygame.Surface((w + 4, h + 8), pygame.SRCALPHA)
-        pygame.draw.rect(bub, (230, 233, 242, 230), (2, 2, w, h), border_radius=9)
-        pygame.draw.polygon(bub, (230, 233, 242, 230), [(w // 2 - 3, h + 1), (w // 2 + 5, h + 1), (w // 2, h + 7)])
+        w, h = int(34 * K), int(18 * K)
+        bub = pygame.Surface((w + 4, h + int(8 * K)), pygame.SRCALPHA)
+        pygame.draw.rect(bub, (230, 233, 242, 230), (2, 2, w, h), border_radius=h // 2)
+        pygame.draw.polygon(bub, (230, 233, 242, 230), [(w // 2 - 3, h + 1), (w // 2 + 5, h + 1), (w // 2, h + int(7 * K))])
         for i in range(3):
-            k = (math.sin(self.frame * 0.25 - i * 0.9) + 1) / 2
-            pygame.draw.circle(bub, (40, 50, 80), (2 + 9 + i * 8, 2 + h // 2 - int(k * 2)), 2)
+            kk = (math.sin(self.frame * 0.22 - i * 0.9) + 1) / 2
+            pygame.draw.circle(bub, (40, 50, 80), (2 + int(9 * K) + i * int(8 * K), 2 + h // 2 - int(kk * 2)), max(1, int(2 * K)))
         b.blit(bub, (x - w / 2, y - h / 2))
 
     def _draw_label(self, b, label, x, y, color, alpha):
-        s = fx.text("ui_bold", 12, label, (10, 12, 24))
+        s = fx.text("ui_bold", max(9, int(12 * K)), label, (10, 12, 24))
         pill = pygame.Surface((s.get_width() + 14, s.get_height() + 4), pygame.SRCALPHA)
         pygame.draw.rect(pill, (*color, 235), pill.get_rect(), border_radius=9)
         pill.blit(s, (7, 2))
         pill.set_alpha(alpha)
         b.blit(pill, (x - pill.get_width() / 2, y - pill.get_height() / 2))
 
-    # ---- brain overlays ---------------------------------------------------
-    def _brain_state(self):
-        g = self.guard
-        gx, gy = int(g.p1[0] // T), int(g.p1[1] // T)
-        gd = g.d1
-        return gx, gy, gd, int(self.thieves[-1].has_gold)
+    def _draw_alert(self, b, pos):
+        if pos is None:
+            return
+        kk = ease_out_back(min(1, self.alert_age / 12), 2.6)
+        if not hasattr(self, "_alert_spr"):
+            a = pygame.Surface((96, 96), pygame.SRCALPHA)
+            pygame.draw.circle(a, (255, 230, 120), (48, 48), 42)
+            pygame.draw.circle(a, (230, 40, 60), (48, 48), 36)
+            pygame.draw.polygon(a, (230, 40, 60), [(30, 80), (48, 94), (52, 78)])
+            ex = fx.text("title", 56, "!", (255, 255, 255))
+            a.blit(ex, (48 - ex.get_width() / 2, 46 - ex.get_height() / 2))
+            self._alert_spr = pygame.transform.smoothscale(a, (int(40 * K), int(40 * K)))
+        spr = pygame.transform.rotozoom(self._alert_spr, math.sin(self.alert_age * 0.3) * 8 * max(0, 1 - self.alert_age / 40), max(0.01, kk))
+        b.blit(spr, (pos[0] - spr.get_width() / 2 + 18 * K, pos[1] - 46 * K - spr.get_height() / 2))
 
-    def _draw_values(self, b):
-        gx, gy, gd, hg = self._brain_state()
-        vals = {(x, y): float(self.Q[x, y, gx, gy, gd, hg].max()) for (x, y) in self.m.floor
-                if self.Q[x, y, gx, gy, gd, hg].any()}            # skip never-explored states
+    # ---- brain overlays ---------------------------------------------------
+    def _draw_values(self, b, state):
+        vals = {}
+        for (x, y) in self.m.floor:
+            q = self.qfunc((x, y) + tuple(state[2:]))
+            if q.any():
+                vals[(x, y)] = float(q.max())
         if not vals:
             return
         lo, hi = min(vals.values()), max(vals.values())
         span = (hi - lo) or 1
-        cell = pygame.Surface((T - 6, T - 6), pygame.SRCALPHA)
+        cell = pygame.Surface((T - 4, T - 4), pygame.SRCALPHA)
         for (x, y), v in vals.items():
-            col = cmap(PLASMA, (v - lo) / span)
-            cell.fill((*col, 120))
-            b.blit(cell, (x * T + 3, y * T + 3))
+            cell.fill((*cmap(PLASMA, (v - lo) / span), 118))
+            b.blit(cell, (x * T + 2, y * T + 2))
             label = f"{v:+.1f}" if abs(v) >= 0.05 else "0.0"
-            s = fx.text("ui_semi", 12, label, (255, 255, 255))
-            b.blit(s, (x * T + T - s.get_width() - 6, y * T + T - s.get_height() - 4))
+            s = fx.text("ui_semi", max(9, int(11 * K)), label, (255, 255, 255))
+            b.blit(s, (x * T + T - s.get_width() - 4, y * T + T - s.get_height() - 2))
 
-    def _draw_policy(self, b):
-        gx, gy, gd, hg = self._brain_state()
+    def _draw_policy(self, b, state):
         for (x, y) in self.m.floor:
-            q = self.Q[x, y, gx, gy, gd, hg]
+            q = self.qfunc((x, y) + tuple(state[2:]))
             if not q.any():
                 continue
             a = int(q.argmax())
             cx, cy = center((x, y))
             if a == cfg.WAIT:
-                pygame.draw.circle(b, (255, 255, 255), (int(cx), int(cy)), 7, 2)
+                pygame.draw.circle(b, (255, 255, 255), (int(cx), int(cy)), int(7 * K), 2)
                 continue
             dx, dy = cfg.ACTION_VEC[a]
-            tip = (cx + dx * 16, cy + dy * 16)
-            base = (cx - dx * 10, cy - dy * 10)
-            sx, sy = -dy * 8, dx * 8
-            thick_line(b, (255, 255, 255, 200), base, (cx + dx * 4, cy + dy * 4), 4)
-            aa_poly(b, (255, 255, 255, 230), [tip, (cx + dx * 3 + sx, cy + dy * 3 + sy), (cx + dx * 3 - sx, cy + dy * 3 - sy)])
+            k = K
+            tip = (cx + dx * 15 * k, cy + dy * 15 * k)
+            sx, sy = -dy * 7 * k, dx * 7 * k
+            thick_line(b, (255, 255, 255, 200), (cx - dx * 9 * k, cy - dy * 9 * k), (cx + dx * 4 * k, cy + dy * 4 * k), 4 * k)
+            aa_poly(b, (255, 255, 255, 230), [tip, (cx + dx * 3 * k + sx, cy + dy * 3 * k + sy), (cx + dx * 3 * k - sx, cy + dy * 3 * k - sy)])
 
     def _draw_visits(self, b):
         v = np.log1p(self.visits.astype(np.float64))
         hi = v.max() or 1
         cell = pygame.Surface((T, T), pygame.SRCALPHA)
         for (x, y) in self.m.floor:
-            k = v[x, y] / hi
-            cell.fill((*cmap(MAGMA, k), int(40 + 130 * k)))
+            kk = v[x, y] / hi
+            cell.fill((*cmap(MAGMA, kk), int(40 + 130 * kk)))
             b.blit(cell, (x * T, y * T))
+
+    def _draw_badge(self, out, badge):
+        if not badge:
+            return
+        bt = fx.text("ui_bold", 11, badge, C["text"], spacing=2)
+        br = pygame.Rect(0, 0, bt.get_width() + 22, 22)
+        br.topright = (self.bw - 12, 12)
+        pill = pygame.Surface(br.size, pygame.SRCALPHA)
+        col = (200, 40, 60) if "REC" in badge else (16, 20, 40)
+        pygame.draw.rect(pill, (*col, 215), pill.get_rect(), border_radius=11)
+        pygame.draw.rect(pill, (*C["panel_line"], 255), pill.get_rect(), 1, border_radius=11)
+        pill.blit(bt, (9, 4))
+        if "REC" in badge and (self.frame // 20) % 2 == 0:
+            pygame.draw.circle(pill, (255, 255, 255), (br.w - 14, 11), 4)
+        out.blit(pill, br.topleft)
 
     # ======================================================================
     # Sidebar HUD
@@ -1010,147 +1098,139 @@ class Renderer:
         s = self.screen
         X0 = self.bw
         s.blit(self.side_bg, (X0, 0))
-        x = X0 + 28
-        y = 22
+        x, y = X0 + 28, 20
+        roomy = self.H >= 780
         t1 = fx.text("title", 46, "MIDNIGHT", C["text"])
         t2 = fx.text("title", 46, "HEIST", C["gold"])
         s.blit(t1, (x, y))
         g2 = fx.glow(t2, 6, 1)
-        s.blit(g2, (x + t1.get_width() + 12 - 12, y - 12), special_flags=pygame.BLEND_ADD)
+        s.blit(g2, (x + t1.get_width(), y - 12), special_flags=pygame.BLEND_ADD)
         s.blit(t2, (x + t1.get_width() + 12, y))
         s.blit(fx.text("ui_semi", 12, hud.get("subtitle", self.title_sub), C["text_dim"], spacing=2), (x, y + 64))
-        # speed / pause / rec badge
-        badge = hud.get("badge")
-        if badge:
-            bt = fx.text("ui_bold", 11, badge, C["text"], spacing=2)
-            br = pygame.Rect(0, 0, bt.get_width() + 18, 22)
-            br.topright = (self.bw - 12, 12)
-            pill = pygame.Surface(br.size, pygame.SRCALPHA)
-            col = (200, 40, 60) if "REC" in badge else (20, 26, 48)
-            pygame.draw.rect(pill, (*col, 210), pill.get_rect(), border_radius=11)
-            pygame.draw.rect(pill, (*C["panel_line"], 255), pill.get_rect(), 1, border_radius=11)
-            pill.blit(bt, (9, 4))
-            if "REC" in badge and (self.frame // 20) % 2 == 0:
-                pygame.draw.circle(pill, (255, 255, 255), (br.w - 14, 11), 4)
-            s.blit(pill, br.topleft)
-        y += 100
+        y += 98
 
-        # ---- night card ----
+        # ---- tonight ----
         self._section(s, "TONIGHT", x, y)
-        y += 22
-        s.blit(fx.text("title", 34, f"NIGHT {hud.get('episode', 1)}", C["text"]), (x, y))
+        y += 20
+        s.blit(fx.text("title", 32, f"NIGHT {hud.get('episode', 1)}", C["text"]), (x, y))
         st = fx.text("ui_med", 14, f"STEP {hud.get('step', 0)} / {cfg.MAX_STEPS}", C["text_dim"])
-        s.blit(st, (x + 324 - st.get_width(), y + 18))
-        y += 50
+        s.blit(st, (x + 324 - st.get_width(), y + 16))
+        y += 46
         pygame.draw.rect(s, (24, 30, 54), (x, y, 324, 5), border_radius=3)
         frac = min(1, hud.get("step", 0) / cfg.MAX_STEPS)
         if frac > 0:
             pygame.draw.rect(s, C["thief"], (x, y, int(324 * frac), 5), border_radius=3)
-        y += 16
+        y += 14
         status, col = hud.get("status", ("SNEAKING", C["thief"]))
         stt = fx.text("ui_bold", 13, status, col, spacing=2)
         pill = pygame.Rect(x, y, stt.get_width() + 34, 28)
-        pygame.draw.rect(s, (*[int(c * 0.22) for c in col],), pill, border_radius=14)
+        pygame.draw.rect(s, tuple(int(c * 0.22) for c in col), pill, border_radius=14)
         pygame.draw.rect(s, col, pill, 1, border_radius=14)
         pulse = (math.sin(self.frame * 0.15) + 1) / 2
         aa_circle(s, lerp_color(col, (255, 255, 255), pulse * 0.4), (x + 15, y + 14), 4)
         s.blit(stt, (x + 26, y + 6))
-        ret = hud.get("ret", 0.0)
-        rt = fx.text("ui_semi", 14, f"RETURN {ret:+.2f}", C["text_dim"])
+        rt = fx.text("ui_semi", 14, f"RETURN {hud.get('ret', 0.0):+.2f}", C["text_dim"])
         s.blit(rt, (x + 324 - rt.get_width(), y + 6))
-        y += 46
+        y += 42
 
-        # ---- brain panel ----
+        # ---- brain ----
         if hud.get("ghosts"):
-            self._section(s, "GHOST RACE", x, y)
+            self._section(s, hud.get("ghost_title", "GHOST RACE"), x, y)
             y += 24
-            for label, col, outcome in hud["ghosts"]:
-                aa_circle(s, col, (x + 8, y + 11), 6)
+            for label, colg, outcome in hud["ghosts"]:
+                aa_circle(s, colg, (x + 8, y + 11), 6)
                 s.blit(fx.text("ui_semi", 15, label, C["text"]), (x + 24, y + 1))
                 oc = {"caught": ("BUSTED", C["bad"]), "escape": ("ESCAPED", C["good"]),
                       "timeout": ("TOO SLOW", C["meh"])}.get(outcome, ("SNEAKING", C["text_faint"]))
                 ot = fx.text("ui_bold", 12, oc[0], oc[1], spacing=1)
                 s.blit(ot, (x + 324 - ot.get_width(), y + 4))
                 y += 30
-            y += 162 - 30 * len(hud["ghosts"])
+            used = 30 * len(hud["ghosts"])
+            for line in hud.get("blurb", []):
+                s.blit(fx.text("ui", 12, line, C["text_dim"]), (x, y + 6))
+                y += 18
+                used += 18
+            y += max(0, 158 - used)
         else:
             self._section(s, "WHAT THE THIEF IS THINKING", x, y)
             y += 24
-            q = hud.get("q")
-            act = hud.get("action")
+            q, act = hud.get("q"), hud.get("action")
             if hud.get("brainless"):
-                msg = fx.text("ui_semi", 14, "NO BRAIN YET.  PICKING MOVES AT RANDOM.", C["text_dim"])
-                s.blit(msg, (x, y + 4))
+                s.blit(fx.text("ui_semi", 14, "NO BRAIN YET. PICKING MOVES AT RANDOM.", C["text_dim"]), (x, y + 4))
                 s.blit(fx.text("ui", 13, "Run  python train.py  to give it one.", C["text_faint"]), (x, y + 26))
-                y += 24
-            names = cfg.THIEF_ACTION_NAMES
-            if q is not None:
-                qlo, qhi = float(np.min(q)), float(np.max(q))
-                qspan = (qhi - qlo) or 1.0
-            for i in range(5):
-                ry = y + i * 30
-                chosen = (i == act)
-                if chosen:
-                    hl = pygame.Surface((324, 26), pygame.SRCALPHA)
-                    pygame.draw.rect(hl, (*C["thief"], 34), hl.get_rect(), border_radius=6)
-                    s.blit(hl, (x, ry - 3))
-                    pygame.draw.rect(s, C["thief"], (x, ry - 3, 3, 26), border_radius=2)
-                icx, icy = x + 17, ry + 10
-                ic = C["thief"] if chosen else C["text_dim"]
-                if i < 4:
-                    dx, dy = cfg.ACTION_VEC[i]
-                    sx_, sy_ = -dy * 5, dx * 5
-                    aa_poly(s, ic, [(icx + dx * 7, icy + dy * 7), (icx - dx * 3 + sx_, icy - dy * 3 + sy_),
-                                    (icx - dx * 3 - sx_, icy - dy * 3 - sy_)])
-                else:
-                    pygame.draw.circle(s, ic, (icx, icy), 5, 2)
-                s.blit(fx.text("ui_semi" if chosen else "ui", 13, names[i], C["text"] if chosen else C["text_dim"]), (x + 32, ry + 2))
-                bx0, bw = x + 104, 150
-                pygame.draw.rect(s, (24, 30, 54), (bx0, ry + 6, bw, 8), border_radius=4)
+            else:
                 if q is not None:
-                    v = float(q[i])
-                    k = (v - qlo) / qspan                         # 0 = worst option, 1 = best
-                    L = max(6, int(k * bw))
-                    if v < -5:
-                        colb = C["bad"]                           # this move gets you caught
-                    elif k > 0.999:
-                        colb = C["thief"]
+                    qlo, qhi = float(np.min(q)), float(np.max(q))
+                    qspan = (qhi - qlo) or 1.0
+                for i in range(5):
+                    ry = y + i * 30
+                    chosen = i == act
+                    if chosen:
+                        hl = pygame.Surface((324, 26), pygame.SRCALPHA)
+                        pygame.draw.rect(hl, (*C["thief"], 34), hl.get_rect(), border_radius=6)
+                        s.blit(hl, (x, ry - 3))
+                        pygame.draw.rect(s, C["thief"], (x, ry - 3, 3, 26), border_radius=2)
+                    icx, icy = x + 17, ry + 10
+                    ic = C["thief"] if chosen else C["text_dim"]
+                    if i < 4:
+                        dx, dy = cfg.ACTION_VEC[i]
+                        sx_, sy_ = -dy * 5, dx * 5
+                        aa_poly(s, ic, [(icx + dx * 7, icy + dy * 7), (icx - dx * 3 + sx_, icy - dy * 3 + sy_), (icx - dx * 3 - sx_, icy - dy * 3 - sy_)])
                     else:
-                        colb = lerp_color((70, 84, 128), C["good"], k)
-                    pygame.draw.rect(s, colb, (bx0, ry + 6, L, 8), border_radius=4)
-                    vt = fx.text("ui_med", 13, f"{v:+.2f}", C["text"] if chosen else C["text_dim"])
-                    s.blit(vt, (x + 320 - vt.get_width(), ry + 2))
-            y += 5 * 30 + 12
+                        pygame.draw.circle(s, ic, (icx, icy), 5, 2)
+                    s.blit(fx.text("ui_semi" if chosen else "ui", 13, cfg.THIEF_ACTION_NAMES[i], C["text"] if chosen else C["text_dim"]), (x + 32, ry + 2))
+                    bx0, bw = x + 104, 150
+                    pygame.draw.rect(s, (24, 30, 54), (bx0, ry + 6, bw, 8), border_radius=4)
+                    if q is not None:
+                        v = float(q[i])
+                        kk = (v - qlo) / qspan
+                        colb = C["bad"] if v < -5 else (C["thief"] if kk > 0.999 else lerp_color((70, 84, 128), C["good"], kk))
+                        pygame.draw.rect(s, colb, (bx0, ry + 6, max(6, int(kk * bw)), 8), border_radius=4)
+                        vt = fx.text("ui_med", 13, f"{v:+.2f}", C["text"] if chosen else C["text_dim"])
+                        s.blit(vt, (x + 320 - vt.get_width(), ry + 2))
+            y += 5 * 30 + 4
+
+        # ---- security feed ----
+        if roomy:
+            self._section(s, "SECURITY FEED", x, y)
+            y += 22
+            names = {"N": "NORTH", "E": "EAST", "S": "SOUTH", "W": "WEST"}
+            rows = [("GUARD", C["cone"], f"PATROLLING  ·  FACING {names[cfg.DIR_NAME[self.guard.d1]]}")]
+            if self.search.p:
+                rows.append(("SEARCHLIGHT", C["search"], f"SWEEPING  ·  FACING {names[cfg.DIR_NAME[self.search.d1]]}"))
+            rows.append(("EXIT HATCH", C["door_open"] if self.hatch_u > 0.5 else C["door_locked"],
+                         "OPEN" if self.hatch_u > 0.5 else "LOCKED  ·  NEEDS THE GOLD"))
+            for name, colr, text_ in rows:
+                aa_circle(s, colr, (x + 6, y + 8), 4)
+                s.blit(fx.text("ui_bold", 11, name, C["text"], spacing=1), (x + 18, y + 1))
+                vt = fx.text("ui", 12, text_, C["text_dim"])
+                s.blit(vt, (x + 324 - vt.get_width(), y + 1))
+                y += 22
+            y += 8
 
         # ---- scoreboard ----
         self._section(s, "SCOREBOARD", x, y)
-        y += 22
+        y += 20
         sb = hud.get("score", {"escape": 0, "caught": 0, "timeout": 0, "history": []})
-        for j, (key, lab, col) in enumerate((("escape", "ESCAPED", C["good"]), ("caught", "BUSTED", C["bad"]),
-                                             ("timeout", "TOO SLOW", C["meh"]))):
-            cx = x + j * 112
-            s.blit(fx.text("title", 30, str(sb[key]), col), (cx, y))
-            s.blit(fx.text("ui_semi", 10, lab, C["text_faint"], spacing=1), (cx, y + 42))
-        y += 64
-        hist = sb["history"][-26:]
-        for j, o in enumerate(hist):
-            col = {"escape": C["good"], "caught": C["bad"]}.get(o, C["meh"])
-            aa_circle(s, col, (x + 6 + j * 12.4, y + 5), 4)
-        y += 22
+        for j, (key, lab, colx) in enumerate((("escape", "ESCAPED", C["good"]), ("caught", "BUSTED", C["bad"]), ("timeout", "TOO SLOW", C["meh"]))):
+            s.blit(fx.text("title", 30, str(sb[key]), colx), (x + j * 112, y))
+            s.blit(fx.text("ui_semi", 10, lab, C["text_faint"], spacing=1), (x + j * 112, y + 42))
+        y += 62
+        for j, o in enumerate(sb["history"][-26:]):
+            aa_circle(s, {"escape": C["good"], "caught": C["bad"]}.get(o, C["meh"]), (x + 6 + j * 12.4, y + 5), 4)
+        y += 20
 
         # ---- learning curve ----
-        self._section(s, "HOW IT LEARNED  (GREEDY WIN RATE)", x, y)
-        y += 22
-        box = pygame.Rect(x, y, 324, 58)
-        pygame.draw.rect(s, (14, 19, 38), box, border_radius=6)
-        if self.curve:
-            eps = [c[0] for c in self.curve]
-            emax = max(eps)
+        if self.curve and self.H - y > 150:
+            self._section(s, "HOW IT LEARNED  (GREEDY WIN RATE)", x, y)
+            y += 20
+            box = pygame.Rect(x, y, 324, 54)
+            pygame.draw.rect(s, (14, 19, 38), box, border_radius=6)
+            emax = max(c[0] for c in self.curve)
             pts = [(box.left + 6 + (e_ / emax) * (box.w - 12), box.bottom - 6 - w_ * (box.h - 12)) for e_, w_ in self.curve]
             if len(pts) > 1:
-                fill = pts + [(pts[-1][0], box.bottom - 6), (pts[0][0], box.bottom - 6)]
                 area = pygame.Surface(s.get_size(), pygame.SRCALPHA)
-                pygame.draw.polygon(area, (*C["thief"], 40), fill)
+                pygame.draw.polygon(area, (*C["thief"], 40), pts + [(pts[-1][0], box.bottom - 6), (pts[0][0], box.bottom - 6)])
                 s.blit(area, (0, 0))
                 pygame.draw.aalines(s, C["thief"], False, pts)
             if self.curve_mark is not None:
@@ -1159,25 +1239,22 @@ class Renderer:
                 lt = fx.text("ui_semi", 10, "THIS BRAIN", C["gold"])
                 s.blit(lt, (min(mxp + 4, box.right - lt.get_width() - 4), box.top + 4))
             s.blit(fx.text("ui", 10, "0", C["text_faint"]), (box.left + 4, box.bottom + 2))
-            et = fx.text("ui", 10, f"{emax:,} episodes", C["text_faint"])
+            et = fx.text("ui", 10, f"{emax:,} nights", C["text_faint"])
             s.blit(et, (box.right - et.get_width() - 2, box.bottom + 2))
-        else:
-            s.blit(fx.text("ui", 12, "run train.py to see the curve", C["text_faint"]), (box.left + 10, box.top + 20))
-        y += 80
+            y += 74
 
         # ---- controls ----
-        keys = [("SPACE", "pause"), ("1 2 3", "speed"), ("N", "next"), ("H", "values"), ("P", "policy"),
+        keys = [("SPACE", "pause"), ("1-4", "speed"), ("N", "next"), ("H", "values"), ("P", "policy"),
                 ("V", "visits"), ("L", "light"), ("R", "record"), ("ESC", "quit")]
-        cx, cy = x, max(y, self.H - 66)
-        for k, lab in keys:
-            kt = fx.text("ui_bold", 10, k, C["text"])
-            lt = fx.text("ui", 11, lab, C["text_dim"] if k[0] not in self.overlays else C["thief"])
+        cx, cy = x, max(y, self.H - 64)
+        for kname, lab in keys:
+            on = len(kname) == 1 and kname in self.overlays
+            kt = fx.text("ui_bold", 10, kname, C["text"])
+            lt = fx.text("ui", 11, lab, C["thief"] if on else C["text_dim"])
             w = kt.get_width() + 10 + 5 + lt.get_width() + 12
             if cx + w > x + 330:
-                cx = x
-                cy += 26
+                cx, cy = x, cy + 26
             kr = pygame.Rect(cx, cy, kt.get_width() + 10, 18)
-            on = len(k) == 1 and k in self.overlays
             pygame.draw.rect(s, (40, 70, 100) if on else (24, 30, 54), kr, border_radius=4)
             pygame.draw.rect(s, C["thief"] if on else C["panel_line"], kr, 1, border_radius=4)
             s.blit(kt, (kr.x + 5, kr.y + 3))
@@ -1190,6 +1267,11 @@ class Renderer:
     def _draw_intro(self, age):
         s = self.screen
         s.fill((3, 4, 10))
+        if not hasattr(self, "_intro_bg"):
+            self._intro_bg = pygame.transform.smoothscale(self.art.bg, (self.W, int(self.W * self.bh / self.bw)))
+        bgs = self._intro_bg.copy()
+        bgs.set_alpha(int(36 * min(1, age / 40)))
+        s.blit(bgs, (0, (self.H - bgs.get_height()) / 2))
         k = ease_out_cubic(min(1, age / 50))
         spacing = int(lerp(40, 6, k))
         w1 = fx.text("title", 104, "MIDNIGHT", C["text"], spacing=spacing)
@@ -1200,12 +1282,11 @@ class Renderer:
         title.blit(w2, (w1.get_width() + gap, 0))
         g2 = pygame.Surface(title.get_size(), pygame.SRCALPHA)
         g2.blit(w2, (w1.get_width() + gap, 0))
-        gl = fx.glow(g2, 14, 1)
+        gl = fx.glow(g2, 14, 1).copy()
         cx, cy = self.W / 2, self.H / 2 - 40
-        a = int(255 * k)
         v = int(120 * k)
         gl.fill((v, v, v, 255), special_flags=pygame.BLEND_RGBA_MULT)
-        title.set_alpha(a)
+        title.set_alpha(int(255 * k))
         s.blit(gl, (cx - gl.get_width() / 2, cy - gl.get_height() / 2), special_flags=pygame.BLEND_ADD)
         s.blit(title, (cx - title.get_width() / 2, cy - title.get_height() / 2))
         if age > 30:
@@ -1216,16 +1297,14 @@ class Renderer:
             sub2 = fx.text("ui", 14, self.title_sub, C["thief"], spacing=3).copy()
             sub2.set_alpha(int(255 * k2))
             s.blit(sub2, (cx - sub2.get_width() / 2, cy + 104 + (1 - k2) * 10))
-        # a flashlight sweeping across the title
-        if not hasattr(self, "_beam"):
-            self._beam = pygame.Surface((620, self.H))
-            self._beam.fill((0, 0, 0))
+        if not hasattr(self, "_beam_intro"):
+            self._beam_intro = pygame.Surface((620, self.H))
+            self._beam_intro.fill((0, 0, 0))
             for i in range(210):
                 k_ = (1 - abs(i - 105) / 105) ** 2 * 0.16
-                pygame.draw.line(self._beam, (int(255 * k_), int(224 * k_), int(140 * k_)),
-                                 (i * 2, 0), (i * 2 + 160, self.H), 2)
+                pygame.draw.line(self._beam_intro, (int(255 * k_), int(224 * k_), int(140 * k_)), (i * 2, 0), (i * 2 + 160, self.H), 2)
         sweep = (age * 12) % (self.W + 700) - 420
-        s.blit(self._beam, (sweep, 0), special_flags=pygame.BLEND_ADD)
+        s.blit(self._beam_intro, (sweep, 0), special_flags=pygame.BLEND_ADD)
 
     # ======================================================================
     def present(self):

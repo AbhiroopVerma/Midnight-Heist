@@ -26,7 +26,7 @@ def load(path):
 
 
 def main():
-    logs = sorted(glob.glob(os.path.join(HERE, "logs", "phase1_*_seed*.csv")))
+    logs = sorted(glob.glob(os.path.join(HERE, "logs", "thief_*_seed*.csv")))
     if not logs:
         raise SystemExit("No logs yet. Run `python train.py` first.")
     plt.rcParams.update({"font.family": "DejaVu Sans", "text.color": TEXT, "axes.labelcolor": DIM,
@@ -41,7 +41,7 @@ def main():
             sp.set_color(GRID)
 
     for path in logs:
-        name = os.path.basename(path)[len("phase1_"):-4]          # e.g. q_seed0
+        name = os.path.basename(path)[len("thief_"):-4]           # e.g. q_seed0
         rule = name.split("_")[0]
         d = load(path)
         c = COLORS.get(rule, "#ffffff")

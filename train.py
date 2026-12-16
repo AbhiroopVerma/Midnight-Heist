@@ -1,14 +1,17 @@
 """
 train.py: teach the thief. Headless, fast, no pygame.
 
-    python train.py                      # Phase 1: Q-learning, 30k episodes
-    python train.py --rule sarsa         # same thing with SARSA (Phase 2 preview)
-    python train.py --episodes 5000 --seed 3
+    python train.py                       # Phase 1: Q-learning, 150k nights (~1 min)
+    python train.py --rule sarsa          # SARSA
+    python train.py --dyna 10             # Dyna-Q with 10 planning steps per real step
+    python train.py --eps 0.1             # constant exploration instead of decaying
+    python train.py --no-shaping          # no +2 for grabbing the gold
+    python train.py --step-penalty 0.1    # make every step cost more
 
 Writes:
-    checkpoints/thief_<rule>_ep<N>.npz   snapshots along the way (for the ghost race)
-    checkpoints/thief_<rule>_final.npz   the finished thief
-    logs/phase1_<rule>_seed<S>.csv       the learning curve
+    checkpoints/<tag>_ep<N>.npz   snapshots along the way (for the ghost race)
+    checkpoints/<tag>_final.npz   the finished thief
+    logs/<tag>_seed<S>.csv        the learning curve
 """
 from __future__ import annotations
 
@@ -20,26 +23,29 @@ import time
 import numpy as np
 
 import config as cfg
-from agents.tabular import QAgent
+from agents.dyna import DynaQAgent
+from agents.tabular import QAgent, RouteEncoder
 from env import HeistEnv
-from guards import PatrolGuard
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def epsilon_at(ep: int, total: int) -> float:
-    """Linear decay from EPS_START to EPS_END over the first 70% of training."""
+def epsilon_at(ep: int, total: int, const: float | None) -> float:
+    """Linear decay from EPS_START to EPS_END over the first 70% of training,
+    or a constant if one was given."""
+    if const is not None:
+        return const
     frac = min(1.0, ep / (cfg.EPS_DECAY_FRAC * total))
     return cfg.EPS_START + frac * (cfg.EPS_END - cfg.EPS_START)
 
 
-def evaluate(agent: QAgent, env: HeistEnv) -> dict:
-    """Greedy test from EVERY guard starting point. The patrol is deterministic,
-    so this is the exact win rate, not an estimate."""
+def evaluate(agent, env: HeistEnv) -> dict:
+    """Greedy test from EVERY possible start (guard position x searchlight phase).
+    Everything is deterministic, so this is the exact win rate, not an estimate."""
     results = {"escape": 0, "caught": 0, "timeout": 0}
     steps = []
-    for start in env.guard.starts(env.museum):
-        s = env.reset(guard_start=start)
+    for start in env.starts():
+        s = env.reset(start)
         done = False
         while not done:
             s, r, done, info = env.step(agent.act(s, greedy=True))
@@ -50,65 +56,102 @@ def evaluate(agent: QAgent, env: HeistEnv) -> dict:
             "timeout": results["timeout"] / n, "steps": float(np.mean(steps))}
 
 
-def bar(frac: float, width: int = 24) -> str:
+def bar(frac: float, width: int = 20) -> str:
     full = int(round(frac * width))
     return "#" * full + "." * (width - full)
 
 
-def train(episodes=cfg.EPISODES, rule="q", seed=cfg.SEED, quiet=False):
-    env = HeistEnv(guard=PatrolGuard(), seed=seed)
-    eval_env = HeistEnv(guard=PatrolGuard(), seed=seed + 1)
-    agent = QAgent(rule=rule, seed=seed)
+def make_tag(rule, dyna, eps_const, shaping, step_penalty):
+    tag = f"thief_{rule}"
+    if dyna:
+        tag += f"_dyna{dyna}"
+    if eps_const is not None:
+        tag += f"_eps{eps_const:g}"
+    if not shaping:
+        tag += "_noshaping"
+    if step_penalty is not None:
+        tag += f"_step{step_penalty:g}"
+    return tag
+
+
+def train(episodes=cfg.EPISODES, rule="q", seed=cfg.SEED, dyna=0, eps_const=None,
+          shaping=True, step_penalty=None, tag=None, quiet=False, checkpoints=True,
+          eval_every=cfg.EVAL_EVERY, q_init=0.0, potential=0.0):
+    tag = tag or make_tag(rule, dyna, eps_const, shaping, step_penalty)
+    env = HeistEnv(seed=seed)
+    eval_env = HeistEnv(seed=seed + 1)
+    for e in (env, eval_env):
+        if not shaping:
+            e.r_gold = 0.0
+        if step_penalty is not None:
+            e.r_step = -abs(step_penalty)
+    env.shaping_k = potential                      # eval_env never gets the compass
+    enc = RouteEncoder(env)
+    if dyna:
+        agent = DynaQAgent(enc, n_planning=dyna, rule=rule, seed=seed, q_init=q_init)
+    else:
+        agent = QAgent(enc, rule=rule, seed=seed, q_init=q_init)
     visits = np.zeros((env.museum.w, env.museum.h), dtype=np.int64)
 
     os.makedirs(os.path.join(HERE, "checkpoints"), exist_ok=True)
     os.makedirs(os.path.join(HERE, "logs"), exist_ok=True)
-    log_path = os.path.join(HERE, "logs", f"phase1_{rule}_seed{seed}.csv")
+    log_path = os.path.join(HERE, "logs", f"{tag}_seed{seed}.csv")
     log = open(log_path, "w", newline="")
     writer = csv.writer(log)
-    writer.writerow(["episode", "epsilon", "train_win", "greedy_win",
-                     "greedy_caught", "greedy_timeout", "greedy_steps"])
+    writer.writerow(["episode", "epsilon", "train_win", "train_return", "greedy_win",
+                     "greedy_caught", "greedy_timeout", "greedy_steps", "seconds"])
 
-    recent = []          # outcomes of the last EVAL_EVERY training episodes
+    recent, recent_ret = [], []
     t0 = time.time()
+    if not quiet:
+        print(f"training {tag} (seed {seed}) for {episodes:,} nights on {len(env.starts())} possible starts")
     for ep in range(1, episodes + 1):
-        agent.eps = epsilon_at(ep, episodes)
+        agent.eps = epsilon_at(ep, episodes, eps_const)
 
         # ---- one episode: the core RL loop -------------------------------
         s = env.reset()
         a = agent.act(s)
         done = False
+        ret = 0.0
         while not done:
             s2, r, done, info = env.step(a)
-            a2 = agent.act(s2)                       # SARSA needs the next action
-            agent.update(s, a, r, s2, a2, done)
+            a2 = agent.act(s2)                      # SARSA needs the next action
+            # A timeout isn't a real ending, just the clock running out: keep
+            # bootstrapping from s2 there. Only caught/escape are truly terminal.
+            terminal = done and info["outcome"] != "timeout"
+            agent.update(s, a, r, s2, a2, terminal)
             visits[env.tx, env.ty] += 1
+            ret += r
             s, a = s2, a2
         recent.append(info["outcome"] == "escape")
+        recent_ret.append(ret)
         # ------------------------------------------------------------------
 
-        if ep in cfg.CHECKPOINT_AT:
-            agent.save(os.path.join(HERE, "checkpoints", f"thief_{rule}_ep{ep:05d}.npz"),
+        if checkpoints and ep in cfg.CHECKPOINT_AT:
+            agent.save(os.path.join(HERE, "checkpoints", f"{tag}_ep{ep:06d}.npz"),
                        episode=ep, visits=visits)
 
-        if ep % cfg.EVAL_EVERY == 0 or ep == episodes:
+        if ep % eval_every == 0 or ep == episodes:
             ev = evaluate(agent, eval_env)
-            train_win = float(np.mean(recent)) if recent else 0.0
+            tw = float(np.mean(recent)) if recent else 0.0
+            tr = float(np.mean(recent_ret)) if recent_ret else 0.0
             recent.clear()
-            writer.writerow([ep, round(agent.eps, 4), round(train_win, 4),
-                             round(ev["win"], 4), round(ev["caught"], 4),
-                             round(ev["timeout"], 4), round(ev["steps"], 2)])
+            recent_ret.clear()
+            writer.writerow([ep, round(agent.eps, 4), round(tw, 4), round(tr, 3), round(ev["win"], 4),
+                             round(ev["caught"], 4), round(ev["timeout"], 4), round(ev["steps"], 2),
+                             round(time.time() - t0, 1)])
             log.flush()
             if not quiet:
-                print(f"ep {ep:6d} | eps {agent.eps:.2f} | train win {train_win:5.1%} | "
+                print(f"ep {ep:7,d} | eps {agent.eps:.2f} | train win {tw:5.1%} | "
                       f"greedy win {ev['win']:5.1%} [{bar(ev['win'])}] "
                       f"caught {ev['caught']:5.1%} | {time.time() - t0:5.1f}s")
 
     log.close()
-    final = os.path.join(HERE, "checkpoints", f"thief_{rule}_final.npz")
-    agent.save(final, episode=episodes, visits=visits)
-    if not quiet:
-        print(f"\nsaved {final}\nlog   {log_path}")
+    if checkpoints:
+        final = os.path.join(HERE, "checkpoints", f"{tag}_final.npz")
+        agent.save(final, episode=episodes, visits=visits)
+        if not quiet:
+            print(f"\nsaved {final}\nlog   {log_path}")
     return agent
 
 
@@ -116,6 +159,10 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description="Train the Midnight Heist thief")
     p.add_argument("--episodes", type=int, default=cfg.EPISODES)
     p.add_argument("--rule", choices=["q", "sarsa", "expected"], default="q")
+    p.add_argument("--dyna", type=int, default=0, help="planning steps per real step (Dyna-Q)")
+    p.add_argument("--eps", type=float, default=None, help="constant epsilon (default: decay 1 -> 0.05)")
+    p.add_argument("--no-shaping", action="store_true", help="remove the +2 gold reward")
+    p.add_argument("--step-penalty", type=float, default=None, help="cost per step (default 0.01)")
     p.add_argument("--seed", type=int, default=cfg.SEED)
-    args = p.parse_args()
-    train(args.episodes, args.rule, args.seed)
+    a = p.parse_args()
+    train(a.episodes, a.rule, a.seed, a.dyna, a.eps, not a.no_shaping, a.step_penalty)

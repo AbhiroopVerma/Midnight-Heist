@@ -2,9 +2,16 @@ __pycache__/
 *.pyc
 .pytest_cache/
 checkpoints/*.npz
+!checkpoints/thief_q_ep005000.npz
+!checkpoints/thief_q_ep040000.npz
+!checkpoints/thief_q_final.npz
+!checkpoints/duel_q.npz
+!checkpoints/duel_sarsa.npz
 logs/*.csv
+!logs/thief_q_seed0.csv
 gifs/*
 plots/*
+!plots/phase2_*
 !checkpoints/.gitkeep
 !logs/.gitkeep
 !gifs/.gitkeep
