@@ -418,6 +418,10 @@ class Play:
             badge.append("YOUR MOVE")
         if self.recorder:
             badge.append("REC   ")
+        if getattr(self, "show_fps", False):
+            ts = getattr(self, "_fps_t", [])[-30:]
+            fps = (len(ts) - 1) / (ts[-1] - ts[0]) if len(ts) > 2 and ts[-1] > ts[0] else 0
+            badge.append(f"{fps:.0f} FPS  ·  {self.r.frame} TICKS")
         h = {"episode": self.night_i + 1, "step": env.steps, "max_steps": env.max_steps,
              "status": self.status(), "ret": -self.ret if self.kind == "duel_guard" else self.ret,
              "state": env.state(),
@@ -511,6 +515,8 @@ class Play:
             self.sfx.ok = not self.sfx.ok and bool(self.sfx.sounds)
         elif k == pygame.K_n:
             self.new_match()
+        elif k == pygame.K_f:
+            self.show_fps = not getattr(self, "show_fps", False)
         return True
 
     def held_move(self):
@@ -663,15 +669,17 @@ class Play:
         pygame.key.set_repeat()          # holding is handled by held_move(), not key-repeat events
         self.r.bloom_every = 2
         last, acc = time.perf_counter(), 0.0
+        self._fps_t = []
         while not self.quit:
             for ev in pygame.event.get():
                 self.handle(ev)
             now = time.perf_counter()
             acc += min(0.25, now - last)
             last = now
-            n = min(5, int(acc * cfg.FPS))
+            n = min(10, int(acc * cfg.FPS))
             if n:
                 acc -= n / cfg.FPS
+                self._fps_t.append(now)
                 for i in range(n):
                     self.frame(draw=(i == n - 1))
                     self.sfx.frame += 1
