@@ -23,6 +23,12 @@ Every push to `main` rebuilds it (`.github/workflows/pages.yml`): the Action cop
 7 trained brains into one folder, compiles it with `pygbag --build`, and publishes it to GitHub Pages.
 The browser entry point is `web/main.py` (`play.py --web`: one fixed 1600x900 canvas, async game loop).
 
+- **Any window shape:** the canvas keeps 16:9 and letterboxes (a CSS patch in the workflow, `object-fit: contain`).
+- **Same speed on any laptop:** fixed timestep. The game logic always runs 60 ticks per real second; a slow
+  browser just draws fewer of them. Measured ~13 fps on a GPU-less cloud browser and the timing still holds.
+- **Hold an arrow to keep walking** (one tap = exactly one move).
+- **`?debug`** (e.g. `midnight-heist.abhiroopverma.com/?debug`) puts fps / ticks / last key in the tab title.
+
 ## Run it
 
 ```bash
@@ -227,7 +233,7 @@ After each night you get an accuracy score ("89% like the AI").
 
 | Key | Does |
 | --- | --- |
-| arrows / WASD | move (as guard: you face where you walk) |
+| arrows / WASD | move; hold to keep walking (as guard: you face where you walk) |
 | `SPACE` | wait (thief) / turn 90° (guard) |
 | `C` | **danger preview** (easy mode): hatched tiles = lit after your next move |
 | `Q` | **coach**: the AI's Q-values for *your* exact spot |

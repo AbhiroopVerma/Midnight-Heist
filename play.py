@@ -418,10 +418,7 @@ class Play:
             badge.append("YOUR MOVE")
         if self.recorder:
             badge.append("REC   ")
-        if getattr(self, "show_fps", False):
-            ts = getattr(self, "_fps_t", [])[-30:]
-            fps = (len(ts) - 1) / (ts[-1] - ts[0]) if len(ts) > 2 and ts[-1] > ts[0] else 0
-            badge.append(f"{fps:.0f} FPS  ·  {self.r.frame} TICKS")
+
         h = {"episode": self.night_i + 1, "step": env.steps, "max_steps": env.max_steps,
              "status": self.status(), "ret": -self.ret if self.kind == "duel_guard" else self.ret,
              "state": env.state(),
@@ -516,8 +513,7 @@ class Play:
             self.sfx.ok = not self.sfx.ok and bool(self.sfx.sounds)
         elif k == pygame.K_n:
             self.new_match()
-        elif k == pygame.K_f:
-            self.show_fps = not getattr(self, "show_fps", False)
+
         return True
 
     def held_move(self):
@@ -582,8 +578,6 @@ class Play:
     def step_frames(self):
         if self.you.done:
             return AI_FRAMES[self.speed]
-        if self.held:                                # walking with a held key: brisker steps
-            return max(2, STEP_FRAMES[self.speed] * 2 // 3)
         return STEP_FRAMES[self.speed]
 
     def _play_tick(self):
