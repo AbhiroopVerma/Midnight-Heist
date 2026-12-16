@@ -40,6 +40,24 @@ class RouteEncoder:
         return (s[0], s[1], self.index[(s[2], s[3], s[4])], s[6])
 
 
+class FullEncoder:
+    """(tx, ty, gx, gy, gdir, search_phase, gold) -> everything except the phase.
+    Used when the guard has a brain (Phase 3): no fixed loop to index into."""
+
+    name = "full"
+
+    def __init__(self, env):
+        w, h = env.museum.w, env.museum.h
+        self.shape = (w, h, w, h, 4, 2)
+
+    def __call__(self, s):
+        return (s[0], s[1], s[2], s[3], s[4], s[6])
+
+
+def encoder_for(env):
+    return FullEncoder(env) if env.learned_guard else RouteEncoder(env)
+
+
 class QAgent:
     def __init__(self, encoder, alpha=cfg.ALPHA, gamma=cfg.GAMMA, eps=cfg.EPS_START,
                  rule="q", seed=None, q_init=0.0):
@@ -47,7 +65,8 @@ class QAgent:
         self.enc = encoder
         # q_init > 0 = "optimistic initial values" (S&B 2.6): every untried move
         # looks great until proven otherwise, so the agent goes and tries it.
-        self.Q = np.full(encoder.shape + (cfg.N_ACTIONS,), q_init, dtype=np.float64)
+        dtype = np.float32 if encoder.name == "full" else np.float64     # full tables are big
+        self.Q = np.full(encoder.shape + (cfg.N_ACTIONS,), q_init, dtype=dtype)
         self.alpha, self.gamma, self.eps, self.rule = alpha, gamma, eps, rule
         self.n_actions = cfg.N_ACTIONS
         self.rng = random.Random(seed)
@@ -100,9 +119,9 @@ class QAgent:
     @classmethod
     def load(cls, path: str, env) -> "QAgent":
         data = np.load(path, allow_pickle=False)
-        enc = RouteEncoder(env)
+        enc = FullEncoder(env) if str(data.get("encoder", "route")) == "full" else RouteEncoder(env)
         if tuple(data["Q"].shape[:-1]) != enc.shape:
-            raise SystemExit(f"{path} was trained on a different map. Run `python train.py` again.")
+            raise SystemExit(f"{path} was trained on a different map. Train it again for this map.")
         agent = cls(enc, rule=str(data["rule"]), eps=0.0)
         agent.Q = data["Q"]
         agent.meta = {k: data[k] for k in data.files if k not in ("Q", "rule", "encoder")}

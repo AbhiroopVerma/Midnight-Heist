@@ -1,7 +1,8 @@
 """
 train.py: teach the thief. Headless, fast, no pygame.
 
-    python train.py                       # Phase 1: Q-learning, 150k nights (~1 min)
+    python train.py                       # Phase 1: Q-learning on the Grand Gallery (~1 min)
+    python train.py --map atrium          # another museum (gallery / atrium / library)
     python train.py --rule sarsa          # SARSA
     python train.py --dyna 10             # Dyna-Q with 10 planning steps per real step
     python train.py --eps 0.1             # constant exploration instead of decaying
@@ -9,9 +10,9 @@ train.py: teach the thief. Headless, fast, no pygame.
     python train.py --step-penalty 0.1    # make every step cost more
 
 Writes:
-    checkpoints/<tag>_ep<N>.npz   snapshots along the way (for the ghost race)
-    checkpoints/<tag>_final.npz   the finished thief
-    logs/<tag>_seed<S>.csv        the learning curve
+    checkpoints/<map>_<tag>_ep<N>.npz   snapshots along the way (for the ghost race)
+    checkpoints/<map>_<tag>_final.npz   the finished thief
+    logs/<map>_<tag>_seed<S>.csv        the learning curve
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ import numpy as np
 
 import config as cfg
 from agents.dyna import DynaQAgent
-from agents.tabular import QAgent, RouteEncoder
+from agents.tabular import QAgent, encoder_for
 from env import HeistEnv
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -74,19 +75,20 @@ def make_tag(rule, dyna, eps_const, shaping, step_penalty):
     return tag
 
 
-def train(episodes=cfg.EPISODES, rule="q", seed=cfg.SEED, dyna=0, eps_const=None,
+def train(episodes=None, rule="q", seed=cfg.SEED, dyna=0, eps_const=None,
           shaping=True, step_penalty=None, tag=None, quiet=False, checkpoints=True,
-          eval_every=cfg.EVAL_EVERY, q_init=0.0, potential=0.0):
-    tag = tag or make_tag(rule, dyna, eps_const, shaping, step_penalty)
-    env = HeistEnv(seed=seed)
-    eval_env = HeistEnv(seed=seed + 1)
+          eval_every=cfg.EVAL_EVERY, q_init=0.0, potential=0.0, map_name=cfg.DEFAULT_MAP):
+    episodes = episodes or cfg.MAPS[map_name]["episodes"]
+    tag = tag or f"{map_name}_" + make_tag(rule, dyna, eps_const, shaping, step_penalty)
+    env = HeistEnv(map_name, seed=seed)
+    eval_env = HeistEnv(map_name, seed=seed + 1)
     for e in (env, eval_env):
         if not shaping:
             e.r_gold = 0.0
         if step_penalty is not None:
             e.r_step = -abs(step_penalty)
     env.shaping_k = potential                      # eval_env never gets the compass
-    enc = RouteEncoder(env)
+    enc = encoder_for(env)
     if dyna:
         agent = DynaQAgent(enc, n_planning=dyna, rule=rule, seed=seed, q_init=q_init)
     else:
@@ -104,7 +106,8 @@ def train(episodes=cfg.EPISODES, rule="q", seed=cfg.SEED, dyna=0, eps_const=None
     recent, recent_ret = [], []
     t0 = time.time()
     if not quiet:
-        print(f"training {tag} (seed {seed}) for {episodes:,} nights on {len(env.starts())} possible starts")
+        print(f"training {tag} (seed {seed}) on {cfg.MAPS[map_name]['title']} for {episodes:,} nights, "
+              f"{len(env.starts())} possible starts")
     for ep in range(1, episodes + 1):
         agent.eps = epsilon_at(ep, episodes, eps_const)
 
@@ -157,7 +160,8 @@ def train(episodes=cfg.EPISODES, rule="q", seed=cfg.SEED, dyna=0, eps_const=None
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description="Train the Midnight Heist thief")
-    p.add_argument("--episodes", type=int, default=cfg.EPISODES)
+    p.add_argument("--map", default=cfg.DEFAULT_MAP, choices=cfg.HEIST_MAPS)
+    p.add_argument("--episodes", type=int, default=None, help="default: set per map in config.py")
     p.add_argument("--rule", choices=["q", "sarsa", "expected"], default="q")
     p.add_argument("--dyna", type=int, default=0, help="planning steps per real step (Dyna-Q)")
     p.add_argument("--eps", type=float, default=None, help="constant epsilon (default: decay 1 -> 0.05)")
@@ -165,4 +169,4 @@ if __name__ == "__main__":
     p.add_argument("--step-penalty", type=float, default=None, help="cost per step (default 0.01)")
     p.add_argument("--seed", type=int, default=cfg.SEED)
     a = p.parse_args()
-    train(a.episodes, a.rule, a.seed, a.dyna, a.eps, not a.no_shaping, a.step_penalty)
+    train(a.episodes, a.rule, a.seed, a.dyna, a.eps, not a.no_shaping, a.step_penalty, map_name=a.map)

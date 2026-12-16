@@ -24,7 +24,7 @@ def _dir_towards(a, b):
 
 
 class PatrolGuard:
-    def __init__(self, waypoints=cfg.PATROL):
+    def __init__(self, waypoints):
         self.waypoints = list(waypoints)
         self.route, self.next_action = self._build_route()
         self.index = {st: i for i, st in enumerate(self.route)}
@@ -65,9 +65,17 @@ class PatrolGuard:
 class Searchlight:
     """Turns clockwise one quarter every `hold` steps. phase in [0, 4*hold)."""
 
-    def __init__(self, pos, hold=cfg.SEARCH_HOLD):
+    def __init__(self, pos, hold):
         self.pos, self.hold = pos, hold
         self.period = 4 * hold
 
     def direction(self, phase: int) -> int:
         return (phase // self.hold) % 4
+
+
+class LearnedGuard:
+    """Placeholder for a guard with a brain (Phase 3): its actions come from an
+    agent and are passed into env.step(thief_a, guard_a)."""
+
+    def act(self, state):
+        raise RuntimeError("a learning guard's action must be passed to env.step(thief_a, guard_a)")

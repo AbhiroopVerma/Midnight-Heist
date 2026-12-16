@@ -13,31 +13,32 @@ from __future__ import annotations
 import random
 
 import config as cfg
-from guards import PatrolGuard, Searchlight
+from guards import LearnedGuard, PatrolGuard, Searchlight
 
 
 # --------------------------------------------------------------------------
 # Map parsing
 # --------------------------------------------------------------------------
 class Museum:
-    """A parsed map: walls, spawn, gold, exit, statues, searchlight."""
+    """A parsed map: walls, spawn, gold, exit, statues, columns, shelves, searchlight."""
 
-    BLOCKING = set("#PK")
+    BLOCKING = set("#PKCB")
 
-    def __init__(self, map_str: str = cfg.MUSEUM):
-        rows = [r for r in map_str.splitlines() if r.strip()]
+    def __init__(self, name: str = cfg.DEFAULT_MAP):
+        self.name = name
+        self.spec = cfg.MAPS[name]
+        rows = [r for r in self.spec["layout"].splitlines() if r.strip()]
         self.h, self.w = len(rows), len(rows[0])
         self.walls: set[tuple[int, int]] = set()
-        self.statues: list[tuple[int, int]] = []
+        self.statues, self.columns, self.shelves = [], [], []
         self.spawn = self.gold = self.exit = self.search = None
         for y, row in enumerate(rows):
-            assert len(row) == self.w, f"row {y} has the wrong length"
+            assert len(row) == self.w, f"{name}: row {y} has the wrong length"
             for x, ch in enumerate(row):
                 if ch in self.BLOCKING:
                     self.walls.add((x, y))
-                if ch == "P":
-                    self.statues.append((x, y))
-                elif ch == "K":
+                {"P": self.statues, "C": self.columns, "B": self.shelves}.get(ch, []).append((x, y))
+                if ch == "K":
                     self.search = (x, y)
                 elif ch == "S":
                     self.spawn = (x, y)
@@ -45,7 +46,7 @@ class Museum:
                     self.gold = (x, y)
                 elif ch == "E":
                     self.exit = (x, y)
-        assert self.spawn and self.gold and self.exit, "map needs S, $ and E"
+        assert self.spawn and self.gold and self.exit, f"{name} needs S, $ and E"
         self.rows = rows
         self.floor = [(x, y) for y in range(self.h) for x in range(self.w) if (x, y) not in self.walls]
         self._cone_cache: dict[tuple[int, int, int], frozenset] = {}
@@ -113,22 +114,26 @@ class HeistEnv:
       7. timeout?
     """
 
-    def __init__(self, museum: Museum | None = None, guard=None,
-                 max_steps: int = cfg.MAX_STEPS, seed: int | None = None):
-        self.museum = museum or Museum()
-        self.guard = guard if guard is not None else PatrolGuard()
+    def __init__(self, map_name: str = cfg.DEFAULT_MAP, museum: Museum | None = None,
+                 guard=None, max_steps: int | None = None, seed: int | None = None):
+        self.museum = museum or Museum(map_name)
+        spec = self.museum.spec
+        if guard is None:
+            guard = PatrolGuard(spec["patrol"]) if spec["patrol"] else LearnedGuard()
+        self.guard = guard
+        self.learned_guard = isinstance(guard, LearnedGuard)
         for gx, gy, _ in getattr(self.guard, "route", []):
             assert self.museum.walkable(gx, gy), f"patrol walks through a wall at {(gx, gy)}"
-        if self.museum.search and getattr(self.guard, "route", None):
-            assert len(self.guard.route) % (4 * cfg.SEARCH_HOLD) == 0, \
+        self.search = Searchlight(self.museum.search, spec["hold"]) if self.museum.search else None
+        if self.search and not self.learned_guard:
+            assert len(self.guard.route) % self.search.period == 0, \
                 "searchlight cycle must divide the patrol loop to stay in lockstep"
-        self.search = Searchlight(self.museum.search) if self.museum.search else None
-        self.max_steps = max_steps
+        self.max_steps = max_steps or spec["max_steps"]
         self.r_gold, self.r_step = cfg.R_GOLD, cfg.R_STEP     # tweakable for experiments
         self.shaping_k = 0.0                                   # potential-based shaping strength
-        self._dist = {"gold": self._bfs(self.museum.gold), "exit": self._bfs(self.museum.exit)}
         self.rng = random.Random(seed)
         self._starts = None
+        self._dist = {"gold": self._bfs(self.museum.gold), "exit": self._bfs(self.museum.exit)}
         self.reset()
 
     # ---- state ------------------------------------------------------------
@@ -197,8 +202,17 @@ class HeistEnv:
         the ones where the thief is spotted the moment it lands."""
         if self._starts is None:
             out = []
-            for i, (gx, gy, gd) in enumerate(self.guard.route):
-                ph = i % self.search.period if self.search else 0      # lockstep
+            if self.learned_guard:
+                # a learning guard starts anywhere at least 5 steps from the skylight
+                from_spawn = self._bfs(self.museum.spawn)
+                cands = [(x, y, d, 0) for (x, y) in self.museum.floor for d in range(4)
+                         if from_spawn.get((x, y), 0) >= 5 and (x, y) not in (self.museum.gold, self.museum.exit)]
+            else:
+                cands = []
+                for i, (gx, gy, gd) in enumerate(self.guard.route):
+                    ph = i % self.search.period if self.search else 0      # lockstep
+                    cands.append((gx, gy, gd, ph))
+            for gx, gy, gd, ph in cands:
                 self.gx, self.gy, self.gdir, self.sphase = gx, gy, gd, ph
                 if not self.seen(*self.museum.spawn):
                     out.append((gx, gy, gd, ph))
@@ -263,7 +277,7 @@ class HeistEnv:
 
         # 5. guard acts, searchlight turns
         if guard_a is None:
-            guard_a = self.guard.act(self.state())
+            guard_a = self.guard.act(self.state())   # a learning guard's action is passed in
         info["guard_action"] = guard_a
         if guard_a == cfg.TURN:
             self.gdir = (self.gdir + 1) % 4

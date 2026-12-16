@@ -124,6 +124,18 @@ def steel(w, h, T, rng):
     return col
 
 
+def carpet(w, h, T, rng):
+    """Library carpet: deep green wool with a faint diamond weave."""
+    xs, ys = np.mgrid[0:w, 0:h].astype(np.float32)
+    n = value_noise(w, h, 3, rng) * 0.6 + value_noise(w, h, 40, rng) * 0.4
+    P = T / 2
+    u, v = xs % P - P / 2, ys % P - P / 2
+    diamond = np.clip(1 - np.abs(np.abs(u) + np.abs(v) - P * 0.4) / 1.5, 0, 1)
+    base = np.array([30, 58, 46], np.float32)
+    col = base * (0.8 + 0.3 * n)[..., None] + (diamond * 12)[..., None] * np.array([1.0, 0.9, 0.5])
+    return col
+
+
 def stone_cap(w, h, T, rng):
     """Wall tops: dark slate blocks with mortar lines."""
     xs, ys = np.mgrid[0:w, 0:h].astype(np.float32)
@@ -236,30 +248,33 @@ class MuseumArt:
         self.F = int(T * 0.5)                         # height of a wall's front face
 
         # ---- floor materials ----------------------------------------------
-        zone = np.full((w, h), 2, np.int8)          # 0 marble, 1 steel, 2 parquet
-        for name, x0, y0, x1, y1 in reversed(cfg.ZONES):
-            code = {"marble": 0, "steel": 1, "parquet": 2}[name]
-            zone[x0 * T:(x1 + 1) * T, y0 * T:(y1 + 1) * T] = code
+        codes = {"marble": 0, "steel": 1, "parquet": 2, "carpet": 3}
+        zone = np.full((w, h), 2, np.int8)
+        for name, x0, y0, x1, y1 in reversed(museum.spec["zones"]):
+            zone[x0 * T:(x1 + 1) * T, y0 * T:(y1 + 1) * T] = codes[name]
         floor = parquet(w, h, T, rng)
-        floor = np.where((zone == 0)[..., None], marble(w, h, T, rng), floor)
-        floor = np.where((zone == 1)[..., None], steel(w, h, T, rng), floor)
+        for name, fn in (("marble", marble), ("steel", steel), ("carpet", carpet)):
+            if (zone == codes[name]).any():
+                floor = np.where((zone == codes[name])[..., None], fn(w, h, T, rng), floor)
+        self.zone = zone
+        special = set(museum.columns) | set(museum.statues) | set(museum.shelves) | {museum.search}
         capmask = np.zeros((w, h), bool)
-        for (x, y) in museum.walls:
-            if not self._is_column(x, y) and (x, y) not in museum.statues and (x, y) != museum.search:
-                capmask[x * T:(x + 1) * T, y * T:(y + 1) * T] = True
-
-        # ---- ambient occlusion from walls (soft contact shadows) -----------
         wallmask = np.zeros((w, h), np.float32)
         for (x, y) in museum.walls:
-            if not self._is_column(x, y) and (x, y) not in museum.statues and (x, y) != museum.search:
+            if (x, y) not in special:
+                capmask[x * T:(x + 1) * T, y * T:(y + 1) * T] = True
                 wallmask[x * T:(x + 1) * T, y * T:(y + 1) * T] = 1
+            elif (x, y) in museum.shelves:
+                wallmask[x * T:(x + 1) * T, y * T:(y + 1) * T] = 0.8
+
+        # ---- ambient occlusion from walls (soft contact shadows) -----------
         ao = 0.55 * blur_mask(wallmask, max(2, T // 5)) + 0.45 * blur_mask(wallmask, max(2, T // 14))
         floor *= (1 - 0.62 * np.clip(ao * 1.6, 0, 1))[..., None]
         floor = np.where(capmask[..., None], stone_cap(w, h, T, rng), floor)
         self.bg = _to_surface(floor).convert()
 
         # rugs (before walls so walls overlap their edges)
-        for rx0, ry0, rx1, ry1 in [(2, 9, 5, 10), (2, 1, 5, 2), (8, 9, 11, 10)]:
+        for rx0, ry0, rx1, ry1 in museum.spec.get("rugs", []):
             rr = pygame.Rect(rx0 * T + T // 4, ry0 * T + T // 4, (rx1 - rx0 + 1) * T - T // 2, (ry1 - ry0 + 1) * T - T // 2)
             rug(self.bg, rr, prng, T)
 
@@ -267,6 +282,7 @@ class MuseumArt:
         self.glow = pygame.Surface((w, h), pygame.SRCALPHA)
         self.paintings = []
         self._draw_walls(prng)
+        self._draw_shelves(prng)
         self._draw_columns()
         self._draw_statues(prng)
         self._draw_search_base()
@@ -282,8 +298,10 @@ class MuseumArt:
         return (x, y) in self.m.walls or not (0 <= x < self.m.w and 0 <= y < self.m.h)
 
     def _is_column(self, x, y):
-        """Interior walls in the middle row of the grand hall are drawn as columns."""
-        return y == 5 and 0 < x < self.m.w - 1 and (x, y) in self.m.walls
+        return (x, y) in self.m.columns
+
+    def _special(self, x, y):
+        return (x, y) in self.m.columns or (x, y) in self.m.statues or (x, y) in self.m.shelves or (x, y) == self.m.search
 
     def _add_light(self, surf, cx, cy):
         self.static_light.blit(surf, (cx - surf.get_width() / 2, cy - surf.get_height() / 2),
@@ -306,7 +324,7 @@ class MuseumArt:
         top_light = pygame.Surface((T, T), pygame.SRCALPHA)
         window_i = 0
         for (x, y) in sorted(self.m.walls, key=lambda p: (p[1], p[0])):
-            if self._is_column(x, y) or (x, y) in self.m.statues or (x, y) == self.m.search:
+            if self._special(x, y):
                 continue
             face = not self._wall(x, y + 1)
             top_h = T - F if face else T
@@ -354,7 +372,11 @@ class MuseumArt:
                 window_i += 1
 
     def _is_vault_face(self, x, y):
-        return y == 7 and x in (15, 17)
+        """Walls standing right above the steel vault floor get hazard stripes."""
+        T = self.T
+        if not (0 <= y + 1 < self.m.h):
+            return False
+        return self.zone[x * T + T // 2, (y + 1) * T + T // 2] == 1
 
     def _vault_face(self, X, fy):
         T, F, k = self.T, self.F, self.k
@@ -434,12 +456,59 @@ class MuseumArt:
         beam.blit(shaft, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
         self.static_light.blit(beam, (r.centerx - x0 - r.w * 0.55, fy + F), special_flags=pygame.BLEND_RGBA_ADD)
 
+    # ---- bookshelves -----------------------------------------------------------
+    def _draw_shelves(self, rng):
+        T, F, k, bg = self.T, self.F, self.k, self.bg
+        spines = [(120, 30, 36), (36, 70, 52), (34, 48, 96), (110, 74, 34), (150, 120, 60),
+                  (80, 30, 70), (40, 40, 44), (160, 140, 110), (60, 90, 110)]
+        for (x, y) in sorted(self.m.shelves, key=lambda p: (p[1], p[0])):
+            X, Y = x * T, y * T
+            face = not self._wall(x, y + 1)
+            top_h = T - F if face else T
+            top = pygame.Rect(X, Y, T, top_h)
+            bg.fill((56, 34, 20), top)                                   # shelf top: books seen from above
+            inner = top.inflate(-int(6 * k), -int(6 * k))
+            if inner.h > 2:
+                bx = inner.left
+                while bx < inner.right:
+                    bw = rng.randint(max(2, int(3 * k)), max(3, int(6 * k)))
+                    col = rng.choice(spines)
+                    bg.fill(tuple(int(c * 0.75) for c in col), (bx, inner.top, min(bw, inner.right - bx), inner.h))
+                    bx += bw + 1
+                mid = inner.top + inner.h // 2
+                pygame.draw.line(bg, (40, 24, 14), (inner.left, mid), (inner.right, mid), max(1, int(2 * k)))
+            pygame.draw.rect(bg, (90, 58, 34), top, max(2, int(3 * k)))
+            if not self._wall(x - 1, y):
+                pygame.draw.line(bg, (140, 100, 64), top.topleft, (top.left, top.bottom - 1), max(1, int(2 * k)))
+            if not face:
+                continue
+            fy = Y + T - F                                                # front face: rows of spines
+            bg.fill((44, 26, 14), (X, fy, T, F))
+            for row in range(2):
+                ry0 = fy + int(3 * k) + row * (F // 2)
+                rh = F // 2 - int(5 * k)
+                bx = X + int(3 * k)
+                while bx < X + T - int(3 * k):
+                    bw = rng.randint(max(3, int(4 * k)), max(4, int(8 * k)))
+                    bh = rh - rng.randint(0, max(1, int(4 * k)))
+                    col = rng.choice(spines)
+                    r = pygame.Rect(bx, ry0 + (rh - bh), min(bw, X + T - int(3 * k) - bx), bh)
+                    bg.fill(col, r)
+                    if r.w > 3 and rng.random() < 0.6:
+                        pygame.draw.line(bg, (210, 176, 90), (r.left + 1, r.top + r.h // 3), (r.right - 2, r.top + r.h // 3), 1)
+                    pygame.draw.line(bg, tuple(min(255, c + 40) for c in col), r.topleft, (r.left, r.bottom - 1), 1)
+                    bx += bw
+                pygame.draw.line(bg, (96, 62, 36), (X, ry0 + rh + 1), (X + T, ry0 + rh + 1), max(2, int(3 * k)))
+            pygame.draw.line(bg, (14, 8, 4), (X, Y + T - 2), (X + T - 1, Y + T - 2), max(2, int(3 * k)))
+            if rng.random() < 0.18:                                        # a reading lamp on the shelf
+                cx, cy = X + T // 2, fy - int(2 * k)
+                pygame.draw.ellipse(self.glow, (255, 220, 150, 255), (cx - int(5 * k), cy - int(4 * k), int(10 * k), int(6 * k)))
+                self._add_light(fx.radial_light(int(T * 1.1), (255, 196, 120), peak=0.45, power=1.5, add=0.35), cx, fy + F + T * 0.3)
+
     # ---- columns, statues, searchlight base -----------------------------------
     def _draw_columns(self):
         T, k = self.T, self.k
-        for (x, y) in self.m.walls:
-            if not self._is_column(x, y):
-                continue
+        for (x, y) in self.m.columns:
             X, Y = x * T, y * T
             cx = X + T // 2
             sh = pygame.Surface((T, T // 2), pygame.SRCALPHA)

@@ -1,15 +1,18 @@
 """
 watch.py: watch your thief pull off the heist.
 
-    python watch.py                     # the trained thief (checkpoints/thief_q_final.npz)
+    python watch.py                     # the trained thief in the Grand Gallery
+    python watch.py --map library       # other museums: gallery / atrium / library  (or press M)
+    python watch.py --arena             # Phase 3: thief vs a guard that LEARNED to hunt
+    python watch.py --arena --round 3   # an earlier generation of the arms race
     python watch.py --random            # Phase 0: a thief with no brain at all
     python watch.py --ghost             # ghost race: 3 stages of training on one board
     python watch.py --duel              # Phase 2: Q-learning vs SARSA, same night, same guard
     python watch.py --ckpt checkpoints/thief_q_ep010000.npz
     python watch.py --record gifs/heist.mp4 --episodes 3
 
-Keys: SPACE pause | 1 2 3 4 speed | N next night | H values | P policy | V visits
-      L lit tiles | R record GIF | ESC quit
+Keys: SPACE pause | 1 2 3 4 speed | N next night | M next museum | H values | P policy
+      V visits | L lit tiles | R record GIF | ESC quit
 """
 from __future__ import annotations
 
@@ -26,7 +29,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 def parse():
     p = argparse.ArgumentParser(description="Watch Midnight Heist")
-    p.add_argument("--ckpt", default=os.path.join(HERE, "checkpoints", "thief_q_final.npz"))
+    p.add_argument("--map", default=None, help="gallery / atrium / library")
+    p.add_argument("--ckpt", default=None, help="a specific thief checkpoint")
+    p.add_argument("--arena", action="store_true", help="Phase 3: thief vs learned guard (run arena.py first)")
+    p.add_argument("--league", action="store_true", help="arena: use the league-trained brains")
+    p.add_argument("--round", type=int, default=None, help="arena: which generation (default: final)")
     p.add_argument("--random", action="store_true", help="brainless random thief (Phase 0)")
     p.add_argument("--ghost", action="store_true", help="ghost race between training stages")
     p.add_argument("--ghosts", nargs="*", help="checkpoints for the ghost race (oldest first)")
@@ -52,12 +59,15 @@ import numpy as np          # noqa: E402
 import pygame               # noqa: E402
 
 import config as cfg        # noqa: E402
+cfg.MAPS = dict(cfg.MAPS)
 from agents.tabular import QAgent   # noqa: E402
 from env import HeistEnv, Museum    # noqa: E402
 from render import Renderer         # noqa: E402
 
 GHOST_TINTS = [(255, 110, 180), (180, 140, 255), None]
 SPEED_NAME = {1: "1x", 2: "2x", 3: "6x", 4: "TURBO"}
+GUARD_ACTIONS = ["NORTH", "SOUTH", "WEST", "EAST", "TURN"]
+CK = os.path.join(HERE, "checkpoints")
 
 
 # --------------------------------------------------------------------------
@@ -106,36 +116,55 @@ class Recorder:
 # The director: runs nights, feeds the renderer, handles keys
 # --------------------------------------------------------------------------
 class Director:
-    def __init__(self, args):
+    def __init__(self, args, map_name):
         self.args = args
-        self.museum = Museum()
-        probe = HeistEnv(museum=self.museum)
+        self.map_name = map_name
+        self.museum = Museum(map_name)
+        spec = self.museum.spec
+        probe = HeistEnv(map_name, museum=self.museum)
         self.starts = probe.starts()
         self.start_i = (args.start or 0) % len(self.starts)
+        self.max_steps = probe.max_steps
+        self.guard_agent = None
+        self.switch_map = False
 
         self.agents, self.labels, self.tints, self.alphas = [], [], [], []
-        qfunc, visits, mark, curve_tag = None, None, None, "thief_q"
+        qfunc, visits, mark, curve, curve_title = None, None, None, [], None
         self.mode = "single"
-        if args.random:
+        title = spec["title"]
+        if args.arena:
+            self.mode = "arena"
+            self.kind = "league" if args.league else "naive"
+            self.probe = probe
+            if not os.path.exists(os.path.join(CK, f"penthouse_{self.kind}_thief_r01.npz")):
+                sys.exit("The arena needs Phase 3 brains. Run `python arena.py` first (about 5 minutes).")
+            self.rounds = len([f for f in os.listdir(CK) if f.startswith(f"penthouse_{self.kind}_thief_r")])
+            # replay: night 1 = thief gen 1 vs guard gen 0, night 2 = thief 1 vs guard 1, night 3 = thief 2 vs guard 1...
+            self.half = 2 * (args.round - 1) + 1 if args.round else 1
             self.agents, self.labels, self.tints, self.alphas = [None], [None], [None], [255]
-            subtitle = "PHASE 0  ·  RANDOM THIEF (NO BRAIN)"
-            curve_tag = None
+            self._load_arena_pair()
+            qfunc = lambda st: self.agents[0].q(st)                       # noqa: E731
+            subtitle = f"PHASE 3  ·  ARMS RACE REPLAY  ·  {self.kind.upper()}"
+            curve, curve_title = self._arms_curve(self.kind), "ARMS RACE  (THIEF WIN RATE BY ROUND)"
+            mark = self._half_x()
+        elif args.random:
+            self.agents, self.labels, self.tints, self.alphas = [None], [None], [None], [255]
+            subtitle = f"{title}  ·  RANDOM THIEF"
         elif args.duel:
             self.mode = "duel"
-            for path, label, tint in ((os.path.join(HERE, "checkpoints", "duel_sarsa.npz"), "SARSA", (255, 110, 180)),
-                                      (os.path.join(HERE, "checkpoints", "duel_q.npz"), "Q-LEARNING", None)):
+            for path, label, tint in ((os.path.join(CK, "duel_sarsa.npz"), "SARSA", (255, 110, 180)),
+                                      (os.path.join(CK, "duel_q.npz"), "Q-LEARNING", None)):
                 if not os.path.exists(path):
                     sys.exit("The duel needs Phase 2 brains. Run `python experiments.py cliff` first.")
                 self.agents.append(QAgent.load(path, probe))
                 self.labels.append(label)
                 self.tints.append(tint)
                 self.alphas.append(255)
-            qfunc = self.agents[-1].q
-            subtitle = "PHASE 2  ·  Q-LEARNING vs SARSA"
             for i, ag in enumerate(self.agents):        # both keep slipping 10% of the time
                 ag.eps = 0.1
                 ag.rng.seed(1000 + i)
-            curve_tag = None
+            qfunc = self.agents[-1].q
+            subtitle = "PHASE 2  ·  Q-LEARNING vs SARSA"
         elif args.ghost:
             self.mode = "ghost"
             paths = args.ghosts or self._default_ghosts()
@@ -147,21 +176,24 @@ class Director:
                 self.tints.append(GHOST_TINTS[-len(paths):][i] if len(paths) <= 3 else None)
                 self.alphas.append(255 if i == len(paths) - 1 else 215)
             qfunc = self.agents[-1].q
-            subtitle = "PHASE 1  ·  GHOST RACE"
+            subtitle = f"{title}  ·  GHOST RACE"
+            curve = self._load_curve()
         else:
-            if not os.path.exists(args.ckpt):
-                sys.exit(f"No checkpoint at {args.ckpt}. Run `python train.py` first (about a minute), "
+            path = args.ckpt or os.path.join(CK, f"{map_name}_thief_q_final.npz")
+            if not os.path.exists(path):
+                sys.exit(f"No checkpoint at {path}. Run `python train.py --map {map_name}` first, "
                          f"or `python watch.py --random` for the brainless thief.")
-            ag = QAgent.load(args.ckpt, probe)
+            ag = QAgent.load(path, probe)
             self.agents, self.labels, self.tints, self.alphas = [ag], [None], [None], [255]
             qfunc = ag.q
             visits = ag.meta.get("visits")
             mark = int(ag.meta.get("episode", 0))
-            subtitle = f"PHASE 1  \u00b7  Q-LEARNING  \u00b7  {mark // 1000}K NIGHTS"
+            subtitle = f"{title}  ·  {mark // 1000}K NIGHTS"
+            curve = self._load_curve()
 
         self.r = Renderer(self.museum, title_sub=subtitle, tile=args.tile)
         self.r.overlays = set(args.overlays.upper())
-        self.r.set_brain(qfunc, visits, self._load_curve(curve_tag) if curve_tag else [], mark)
+        self.r.set_brain(qfunc, visits, curve, mark, curve_title)
         self.rng = np.random.default_rng(0)
 
         self.speed = args.speed
@@ -177,35 +209,71 @@ class Director:
 
     # ---- data -------------------------------------------------------------
     def _default_ghosts(self):
-        ck = os.path.join(HERE, "checkpoints")
-        want = ["thief_q_ep005000.npz", "thief_q_ep040000.npz", "thief_q_final.npz"]
-        paths = [os.path.join(ck, w) for w in want if os.path.exists(os.path.join(ck, w))]
+        """An early brain, the last one before it figured the museum out, and the final one."""
+        m = self.map_name
+        final = os.path.join(CK, f"{m}_thief_q_final.npz")
+        early = os.path.join(CK, f"{m}_thief_q_ep005000.npz")
+        mids = sorted(f for f in os.listdir(CK) if f.startswith(f"{m}_thief_q_ep"))
+        wins = dict(self._load_curve())
+        before = [f for f in mids if wins.get(int(f[-10:-4]), 1.0) < 0.5 and f != os.path.basename(early)]
+        paths = [p for p in (early, os.path.join(CK, before[-1]) if before else None, final) if p and os.path.exists(p)]
         if len(paths) < 2:
-            sys.exit("The ghost race needs checkpoints. Run `python train.py` first.")
+            sys.exit(f"The ghost race needs checkpoints. Run `python train.py --map {m}` first.")
         return paths
 
-    def _load_curve(self, tag):
-        path = os.path.join(HERE, "logs", f"{tag}_seed0.csv")
+    def _load_curve(self):
+        path = os.path.join(HERE, "logs", f"{self.map_name}_thief_q_seed0.csv")
         if not os.path.exists(path):
             return []
         with open(path) as f:
             return [(int(r["episode"]), float(r["greedy_win"])) for r in csv.DictReader(f)]
 
+    # ---- arena replay -------------------------------------------------------
+    def _half_x(self):
+        r = (self.half + 1) // 2
+        return r - 0.5 if self.half % 2 == 1 else r
+
+    def _load_arena_pair(self):
+        r = (self.half + 1) // 2
+        g = r - 1 if self.half % 2 == 1 else r
+        self.agents[0] = QAgent.load(os.path.join(CK, f"penthouse_{self.kind}_thief_r{r:02d}.npz"), self.probe)
+        if g == 0:
+            from agents.tabular import FullEncoder
+            self.guard_agent = QAgent(FullEncoder(self.probe), eps=0.0, seed=0)   # untrained guard
+        else:
+            self.guard_agent = QAgent.load(os.path.join(CK, f"penthouse_{self.kind}_guard_r{g:02d}.npz"), self.probe)
+        self.gens = (r, g)
+
+    def _arms_curve(self, kind):
+        path = os.path.join(HERE, "logs", f"penthouse_{kind}_arms.csv")
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            rows = list(csv.DictReader(f))
+        return [(int(r["round"]) - (0.5 if r["trained"] == "thief" else 0), float(r["thief_win"])) for r in rows]
+
     # ---- nights -------------------------------------------------------------
     def start_night(self):
+        if self.mode == "arena" and self.nights > 0 and not self.args.round:
+            self.half = self.half % (2 * self.rounds) + 1                 # next half-round
+            self._load_arena_pair()
+            self.r.curve_mark = self._half_x()
         start = self.starts[self.start_i % len(self.starts)]
         self.start_i += 7                       # hop around the patrol so nights feel different
         self.envs = []
         for _ in self.agents:
-            env = HeistEnv(museum=self.museum)
+            env = HeistEnv(self.map_name, museum=self.museum)
             env.reset(start)
             self.envs.append(env)
         self.ret = 0.0
         self.last_q, self.last_a = None, None
+        self.last_gq, self.last_ga = None, None
         self.r.new_episode([self.museum.spawn] * len(self.envs), self.labels, self.tints, self.alphas,
                            snap=self.envs[-1].snapshot())
         if self.agents[-1] is not None:
             self.last_q = self.agents[-1].q(self.envs[-1].state()).copy()
+        if self.guard_agent is not None:
+            self.last_gq = self.guard_agent.q(self.envs[-1].state()).copy()
         self.tween = self.step_frames()
         self._stepped = False
 
@@ -225,7 +293,11 @@ class Director:
                 q = ag.q(s).copy()
                 a = ag.act(s, greedy=self.mode != "duel")
             p = env.snapshot()
-            s2, rwd, done, info = env.step(a)
+            ga = None
+            if self.guard_agent is not None:
+                self.last_gq = self.guard_agent.q(s).copy()
+                ga = self.last_ga = self.guard_agent.act(s, greedy=True)
+            s2, rwd, done, info = env.step(a, ga)
             n = env.snapshot()
             prevs.append(p)
             news.append(n)
@@ -273,7 +345,14 @@ class Director:
         main = self.envs[-1]
         h = {"episode": self.nights + 1, "step": main.steps, "status": self.status(),
              "ret": self.ret, "q": self.last_q, "action": self.last_a, "score": self.score,
-             "badge": "  ".join(badge), "brainless": self.args.random, "state": main.state()}
+             "badge": "  ".join(badge), "brainless": self.args.random, "state": main.state(),
+             "max_steps": self.max_steps}
+        if self.guard_agent is not None:
+            h["guard_q"], h["guard_action"], h["guard_mode"] = self.last_gq, self.last_ga, "HUNTING"
+            tr, gg = self.gens
+            turn = "THIEF JUST TRAINED" if tr > gg else "GUARD JUST TRAINED"
+            h["night_title"] = f"ROUND {tr}"
+            h["night_sub"] = f"THIEF GEN {tr} vs GUARD GEN {gg}  ·  {turn}"
         if self.mode in ("ghost", "duel"):
             h["ghosts"] = [(lab, tint or cfg.C["thief"], env.outcome if self.r.thieves[i].outcome else None)
                            for i, (lab, tint, env) in enumerate(zip(self.labels, self.tints, self.envs))]
@@ -305,6 +384,8 @@ class Director:
             self.paused = not self.paused
         elif k in (pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4):
             self.speed = {pygame.K_1: 1, pygame.K_2: 2, pygame.K_3: 3, pygame.K_4: 4}[k]
+        elif k == pygame.K_m and self.mode in ("single", "ghost") and not self.args.random:
+            self.switch_map = True
         elif k == pygame.K_n:
             self.nights += 1
             self.start_night()
@@ -376,7 +457,7 @@ class Director:
     def run(self):
         clock = pygame.time.Clock()
         running = True
-        while running and not self.done:
+        while running and not self.done and not self.switch_map:
             for ev in pygame.event.get():
                 running = self.handle(ev) and running
             self.frame()
@@ -389,8 +470,29 @@ class Director:
         for rec in (self.recorder, self.key_recorder):
             if rec:
                 rec.close()
-        pygame.quit()
+        return "switch" if (self.switch_map and running) else "quit"
+
+
+def trained_maps():
+    return [m for m in cfg.HEIST_MAPS if os.path.exists(os.path.join(CK, f"{m}_thief_q_final.npz"))]
+
+
+def main(args):
+    if args.arena:
+        Director(args, "penthouse").run()
+    elif args.duel:
+        Director(args, "gallery").run()
+    else:
+        m = args.map or cfg.DEFAULT_MAP
+        while True:
+            if Director(args, m).run() != "switch":
+                break
+            maps = trained_maps() or cfg.HEIST_MAPS
+            m = maps[(maps.index(m) + 1) % len(maps)] if m in maps else maps[0]
+            args.no_intro = True
+            args.ckpt = None
+    pygame.quit()
 
 
 if __name__ == "__main__":
-    Director(ARGS).run()
+    main(ARGS)

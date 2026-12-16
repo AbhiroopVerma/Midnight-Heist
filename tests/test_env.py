@@ -73,7 +73,7 @@ def test_walking_into_guard_is_caught():
 
 
 def test_searchlight_catches():
-    env = fresh(thief=(15, 10), phase=2 * cfg.SEARCH_HOLD)  # facing South
+    env = fresh(thief=(15, 10), phase=2 * cfg.MAPS['gallery']['hold'])  # facing South
     s, r, done, info = env.step(3)                         # step into its light
     assert done and info["caught_by"] == "searchlight"
 
@@ -99,3 +99,19 @@ def test_terminal_update_does_not_bootstrap():
     agent.Q[agent.enc(s2)] = 100.0       # a huge value that must be ignored
     agent.update(s, 3, -10.0, s2, 0, done=True)
     assert np.isclose(agent.q(s)[3], -10.0)
+
+
+def test_every_map_parses_and_patrols_legally():
+    for name in cfg.MAPS:
+        env = HeistEnv(name)          # asserts: patrol never walks through a wall, lockstep holds
+        assert env.starts(), name
+
+
+def test_arena_guard_takes_orders():
+    from agents.tabular import FullEncoder
+    env = HeistEnv("penthouse", seed=0)
+    s = env.reset(env.starts()[0])
+    g0 = (env.gx, env.gy, env.gdir)
+    env.step(cfg.WAIT, cfg.TURN)       # the learning guard turns because WE said so
+    assert (env.gx, env.gy) == g0[:2] and env.gdir == (g0[2] + 1) % 4
+    assert len(FullEncoder(env).shape) == 6

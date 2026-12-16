@@ -332,11 +332,12 @@ class Renderer:
     def _pick_tile(museum):
         if cfg.TILE != "auto":
             return int(cfg.TILE)
+        cap = cfg.TILE_MAX if museum.h > 10 else 88          # small maps get bigger tiles
         if os.environ.get("SDL_VIDEODRIVER") == "dummy":
-            return cfg.TILE_MAX
+            return cap
         info = pygame.display.Info()
         dw, dh = info.current_w or 1600, info.current_h or 900
-        t = min(cfg.TILE_MAX, int(dh * 0.88 / museum.h), int((dw * 0.96 - cfg.SIDEBAR) / museum.w))
+        t = min(cap, int(dh * 0.88 / museum.h), int((dw * 0.96 - cfg.SIDEBAR) / museum.w))
         return max(36, t)
 
     # ======================================================================
@@ -436,9 +437,10 @@ class Renderer:
     # ======================================================================
     # Brain data for overlays
     # ======================================================================
-    def set_brain(self, qfunc=None, visits=None, curve=None, mark=None):
+    def set_brain(self, qfunc=None, visits=None, curve=None, mark=None, curve_title=None):
         self.qfunc, self.visits = qfunc, visits
         self.curve, self.curve_mark = curve or [], mark
+        self.curve_title = curve_title or "HOW IT LEARNED  (GREEDY WIN RATE)"
 
     # ======================================================================
     # Episode / step lifecycle
@@ -1112,12 +1114,16 @@ class Renderer:
         # ---- tonight ----
         self._section(s, "TONIGHT", x, y)
         y += 20
-        s.blit(fx.text("title", 32, f"NIGHT {hud.get('episode', 1)}", C["text"]), (x, y))
-        st = fx.text("ui_med", 14, f"STEP {hud.get('step', 0)} / {cfg.MAX_STEPS}", C["text_dim"])
+        s.blit(fx.text("title", 32, hud.get("night_title", f"NIGHT {hud.get('episode', 1)}"), C["text"]), (x, y))
+        max_steps = hud.get("max_steps", 150)
+        st = fx.text("ui_med", 14, f"STEP {hud.get('step', 0)} / {max_steps}", C["text_dim"])
         s.blit(st, (x + 324 - st.get_width(), y + 16))
         y += 46
+        if hud.get("night_sub"):
+            s.blit(fx.text("ui_semi", 11, hud["night_sub"], C["gold"], spacing=1), (x, y - 4))
+            y += 16
         pygame.draw.rect(s, (24, 30, 54), (x, y, 324, 5), border_radius=3)
-        frac = min(1, hud.get("step", 0) / cfg.MAX_STEPS)
+        frac = min(1, hud.get("step", 0) / max_steps)
         if frac > 0:
             pygame.draw.rect(s, C["thief"], (x, y, int(324 * frac), 5), border_radius=3)
         y += 14
@@ -1190,12 +1196,33 @@ class Renderer:
                         s.blit(vt, (x + 320 - vt.get_width(), ry + 2))
             y += 5 * 30 + 4
 
+        # ---- the guard's brain (Phase 3) ----
+        gq = hud.get("guard_q")
+        if gq is not None:
+            self._section(s, "WHAT THE GUARD IS THINKING", x, y)
+            y += 22
+            glo, ghi = float(np.min(gq)), float(np.max(gq))
+            gspan = (ghi - glo) or 1.0
+            names_g = ["N", "S", "W", "E", "TURN"]
+            cw = 324 // 5
+            for i in range(5):
+                cx0 = x + i * cw
+                chosen = i == hud.get("guard_action")
+                kk = (float(gq[i]) - glo) / gspan
+                bh = max(3, int(kk * 34))
+                col = C["cone"] if chosen else lerp_color((70, 70, 96), (190, 160, 90), kk)
+                pygame.draw.rect(s, (24, 30, 54), (cx0 + 8, y, cw - 16, 34), border_radius=4)
+                pygame.draw.rect(s, col, (cx0 + 8, y + 34 - bh, cw - 16, bh), border_radius=4)
+                lt = fx.text("ui_bold" if chosen else "ui", 11, names_g[i], C["text"] if chosen else C["text_dim"])
+                s.blit(lt, (cx0 + cw // 2 - lt.get_width() // 2, y + 38))
+            y += 60
+
         # ---- security feed ----
-        if roomy:
+        if roomy and gq is None:
             self._section(s, "SECURITY FEED", x, y)
             y += 22
             names = {"N": "NORTH", "E": "EAST", "S": "SOUTH", "W": "WEST"}
-            rows = [("GUARD", C["cone"], f"PATROLLING  ·  FACING {names[cfg.DIR_NAME[self.guard.d1]]}")]
+            rows = [("GUARD", C["cone"], f"{hud.get('guard_mode', 'PATROLLING')}  ·  FACING {names[cfg.DIR_NAME[self.guard.d1]]}")]
             if self.search.p:
                 rows.append(("SEARCHLIGHT", C["search"], f"SWEEPING  ·  FACING {names[cfg.DIR_NAME[self.search.d1]]}"))
             rows.append(("EXIT HATCH", C["door_open"] if self.hatch_u > 0.5 else C["door_locked"],
@@ -1222,7 +1249,7 @@ class Renderer:
 
         # ---- learning curve ----
         if self.curve and self.H - y > 150:
-            self._section(s, "HOW IT LEARNED  (GREEDY WIN RATE)", x, y)
+            self._section(s, self.curve_title, x, y)
             y += 20
             box = pygame.Rect(x, y, 324, 54)
             pygame.draw.rect(s, (14, 19, 38), box, border_radius=6)
@@ -1236,17 +1263,17 @@ class Renderer:
             if self.curve_mark is not None:
                 mxp = box.left + 6 + min(1, self.curve_mark / emax) * (box.w - 12)
                 pygame.draw.line(s, C["gold"], (mxp, box.top + 4), (mxp, box.bottom - 4), 1)
-                lt = fx.text("ui_semi", 10, "THIS BRAIN", C["gold"])
+                lt = fx.text("ui_semi", 10, "THIS BRAIN" if emax >= 100 else "THIS GEN", C["gold"])
                 s.blit(lt, (min(mxp + 4, box.right - lt.get_width() - 4), box.top + 4))
             s.blit(fx.text("ui", 10, "0", C["text_faint"]), (box.left + 4, box.bottom + 2))
-            et = fx.text("ui", 10, f"{emax:,} nights", C["text_faint"])
+            et = fx.text("ui", 10, f"{emax:,.0f} {'rounds' if emax < 100 else 'nights'}", C["text_faint"])
             s.blit(et, (box.right - et.get_width() - 2, box.bottom + 2))
             y += 74
 
         # ---- controls ----
-        keys = [("SPACE", "pause"), ("1-4", "speed"), ("N", "next"), ("H", "values"), ("P", "policy"),
-                ("V", "visits"), ("L", "light"), ("R", "record"), ("ESC", "quit")]
-        cx, cy = x, max(y, self.H - 64)
+        keys = [("SPACE", "pause"), ("1-4", "speed"), ("N", "next"), ("M", "museum"), ("H", "values"),
+                ("P", "policy"), ("V", "visits"), ("L", "light"), ("R", "rec"), ("ESC", "quit")]
+        cx, cy = x, max(y, self.H - 90)
         for kname, lab in keys:
             on = len(kname) == 1 and kname in self.overlays
             kt = fx.text("ui_bold", 10, kname, C["text"])
