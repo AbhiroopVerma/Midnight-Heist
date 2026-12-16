@@ -29,7 +29,7 @@ jobs:
       - name: Install pygbag
         run: pip install pygbag==0.9.3
 
-      - name: Stage only what the game needs (code, fonts, 8 brains)
+      - name: Stage only what the game needs (code, fonts, 7 brains)
         run: |
           set -e
           APP=midnight-heist
@@ -49,10 +49,8 @@ jobs:
       - name: Compile to WebAssembly
         run: pygbag --build --title "Midnight Heist" midnight-heist
 
-      - name: Custom domain
-        run: |
-          if [ -f web/CNAME ]; then cp web/CNAME midnight-heist/build/web/CNAME; fi
-          ls -la midnight-heist/build/web
+      - name: What gets published
+        run: ls -la midnight-heist/build/web
 
       - uses: actions/upload-pages-artifact@v3
         with:

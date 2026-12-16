@@ -13,6 +13,16 @@ Phase 5 **you** play against it.
 
 Built from scratch with `numpy` + `pygame` while working through Sutton & Barto.
 
+## Play it in your browser
+
+**[midnight-heist.abhiroopverma.com](https://midnight-heist.abhiroopverma.com)**: no install, it's the same
+Python game compiled to WebAssembly with [pygbag](https://github.com/pygame-web/pygbag). Desktop + keyboard
+only. The first load fetches the Python runtime, so give it a few seconds, then click to start.
+
+Every push to `main` rebuilds it (`.github/workflows/pages.yml`): the Action copies the code, fonts and the
+7 trained brains into one folder, compiles it with `pygbag --build`, and publishes it to GitHub Pages.
+The browser entry point is `web/main.py` (`play.py --web`: one fixed 1600x900 canvas, async game loop).
+
 ## Run it
 
 ```bash
