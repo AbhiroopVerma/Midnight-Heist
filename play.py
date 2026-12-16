@@ -489,6 +489,7 @@ class Play:
         if ev.type != pygame.KEYDOWN:
             return True
         k = ev.key
+        self.last_key_name = pygame.key.name(k)
         if k == pygame.K_ESCAPE:
             return self.args.web                     # nothing to quit to in a browser tab
         if self.phase == "intro":
@@ -670,6 +671,8 @@ class Play:
         self.r.bloom_every = 2
         last, acc = time.perf_counter(), 0.0
         self._fps_t = []
+        debug = self._web_debug()
+        next_title = 0.0
         while not self.quit:
             for ev in pygame.event.get():
                 self.handle(ev)
@@ -685,7 +688,24 @@ class Play:
                     self.sfx.frame += 1
                 self.r.bloom_every = 2
                 self.present()
+            if debug and now > next_title:            # ?debug in the URL: live stats in the tab title
+                next_title = now + 1.0
+                ts = self._fps_t[-30:]
+                fps = (len(ts) - 1) / (ts[-1] - ts[0]) if len(ts) > 2 and ts[-1] > ts[0] else 0
+                debug.document.title = (f"{fps:.1f} fps | tick {self.r.frame} | step {self.you.steps} | "
+                                        f"key {getattr(self, 'last_key_name', '-')} | overlays {''.join(sorted(self.r.overlays))}")
             await asyncio.sleep(0)
+
+    @staticmethod
+    def _web_debug():
+        """The browser window, if the page was opened with ?debug (pygbag only)."""
+        if sys.platform != "emscripten":
+            return None
+        try:
+            import platform as web
+            return web.window if "debug" in str(web.window.location.search) else None
+        except Exception:
+            return None
 
     def run(self):
         clock = pygame.time.Clock()
