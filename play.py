@@ -24,6 +24,7 @@ Keys: ARROWS/WASD move | SPACE wait (thief) or turn (guard) | C danger preview (
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
 import random
 import sys
@@ -51,6 +52,7 @@ def parse(argv=None):
     p.add_argument("--autopilot", type=float, default=None, metavar="EPS",
                    help="DEMO: your seat is played by the AI's brain, making a random move EPS of the time")
     p.add_argument("--matches", type=int, default=0, help="quit after this many matches (0 = never)")
+    p.add_argument("--web", action="store_true", help="browser build: one fixed canvas, async loop")
     return p.parse_args(argv)
 
 
@@ -69,7 +71,6 @@ from agents.linear import LinearAgent   # noqa: E402
 from agents.tabular import QAgent       # noqa: E402
 from env import HeistEnv, Museum        # noqa: E402
 from match import Match, Night, duel_winner, heist_score, race_winner, record_book, save_night   # noqa: E402
-from recorder import Recorder           # noqa: E402
 import render                           # noqa: E402
 from render import Renderer             # noqa: E402
 from sounds import Sfx                  # noqa: E402
@@ -84,6 +85,15 @@ STEP_FRAMES = {1: 11, 2: 7, 3: 3}          # your moves: snappy, not cinematic
 AI_FRAMES = {1: 7, 2: 4, 3: 2}             # the AI finishing alone
 KEYMAP = {pygame.K_UP: 0, pygame.K_w: 0, pygame.K_DOWN: 1, pygame.K_s: 1, pygame.K_LEFT: 2, pygame.K_a: 2,
           pygame.K_RIGHT: 3, pygame.K_d: 3, pygame.K_SPACE: 4}     # same order as cfg.THIEF_ACTION_NAMES
+WEB_CANVAS = (1600, 900)
+
+
+def web_tile(museum):
+    """Biggest tile that fits the museum + sidebar inside the web canvas."""
+    w, h = WEB_CANVAS
+    return int(max(28, min(88, (w - cfg.SIDEBAR) // museum.w, (h - 10) // museum.h)))
+
+
 RATING_COL = {"BRILLIANT": (80, 220, 255), "BEST": (90, 230, 150), "GOOD": (170, 220, 150),
               "RISKY": (255, 180, 70), "BLUNDER": (255, 70, 90)}
 
@@ -160,6 +170,10 @@ class Play:
         self.recorder = None
         self.matches = 0
         self.quit = False
+        if args.web:
+            pygame.init()
+            self.display = pygame.display.set_mode(WEB_CANVAS)
+            pygame.display.set_caption("Midnight Heist")
         self.new_match(first=True)
 
     # ---- matches and nights -----------------------------------------------------
@@ -181,11 +195,15 @@ class Play:
         self.probe = HeistEnv(map_name, museum=m)
         if map_name != self.cur_map:
             overlays = self.r.overlays if self.r else self.overlays
-            self.r = Renderer(m, title_sub=self.mode_name, tile=self.args.tile)
+            if self.args.web:
+                self.r = Renderer(m, title_sub=self.mode_name, tile=web_tile(m), offscreen=True)
+            else:
+                self.r = Renderer(m, title_sub=self.mode_name, tile=self.args.tile)
             self.r.overlays = set(overlays)
             self.r.race_sub = "YOU: {o} ON STEP {s}"
             self.cur_map = map_name
             if self.args.record and self.recorder is None:
+                from recorder import Recorder       # not in the browser: it needs ffmpeg
                 self.recorder = Recorder(self.args.record, (1920, 1080))
         self.map_name, self.museum = map_name, m
 
@@ -467,7 +485,7 @@ class Play:
             return True
         k = ev.key
         if k == pygame.K_ESCAPE:
-            return False
+            return self.args.web                     # nothing to quit to in a browser tab
         if self.phase == "intro":
             self.phase, self.age = "fadein", 0
             return True
@@ -600,6 +618,26 @@ class Play:
         tobytes = getattr(pygame.image, "tobytes", None) or pygame.image.tostring
         self.recorder.proc.stdin.write(tobytes(canvas, "RGB")) if self.recorder.proc else None
 
+    def present(self):
+        if self.args.web:                            # every museum, centred on one fixed canvas
+            self.display.fill((4, 6, 14))
+            w, h = self.r.screen.get_size()
+            self.display.blit(self.r.screen, ((WEB_CANVAS[0] - w) // 2, (WEB_CANVAS[1] - h) // 2))
+        pygame.display.flip()
+
+    async def run_async(self):
+        """The browser loop (pygbag): same game, but hands control back every frame."""
+        pygame.key.set_repeat(200, 110)
+        clock = pygame.time.Clock()
+        while not self.quit:
+            for ev in pygame.event.get():
+                self.handle(ev)
+            self.frame()
+            self.sfx.frame += 1
+            self.present()
+            clock.tick(cfg.FPS)
+            await asyncio.sleep(0)
+
     def run(self):
         clock = pygame.time.Clock()
         pygame.key.set_repeat(200, 110)
@@ -610,7 +648,7 @@ class Play:
             self.frame()
             self.sfx.frame += 1
             self.capture()
-            pygame.display.flip()
+            self.present()
             if not self.args.headless:
                 clock.tick(cfg.FPS)
         if self.recorder:

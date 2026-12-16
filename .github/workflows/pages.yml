@@ -1,0 +1,69 @@
+# Builds the browser version of Midnight Heist (pygbag -> WebAssembly) and
+# publishes it to GitHub Pages on every push to main.
+name: Publish the web game
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pygbag
+        run: pip install pygbag==0.9.3
+
+      - name: Stage only what the game needs (code, fonts, 8 brains)
+        run: |
+          set -e
+          APP=midnight-heist
+          mkdir -p $APP/agents $APP/assets/fonts $APP/checkpoints
+          cp web/main.py $APP/main.py
+          cp play.py match.py sounds.py render.py art.py fx.py env.py guards.py config.py features.py $APP/
+          cp agents/__init__.py agents/tabular.py agents/linear.py agents/dyna.py $APP/agents/ 2>/dev/null || cp agents/*.py $APP/agents/
+          cp assets/fonts/*.ttf assets/fonts/*.txt $APP/assets/fonts/
+          for f in gallery_thief_q_final atrium_thief_q_final library_thief_q_final \
+                   grand_thief_linear universal_thief_linear \
+                   penthouse_league_thief_r12 penthouse_league_guard_r12; do
+            cp checkpoints/$f.npz $APP/checkpoints/
+          done
+          cp web/favicon.png $APP/favicon.png 2>/dev/null || true
+          du -sh $APP
+
+      - name: Compile to WebAssembly
+        run: pygbag --build --title "Midnight Heist" midnight-heist
+
+      - name: Custom domain
+        run: |
+          if [ -f web/CNAME ]; then cp web/CNAME midnight-heist/build/web/CNAME; fi
+          ls -la midnight-heist/build/web
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: midnight-heist/build/web
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -294,7 +294,7 @@ class SearchView:
 # The renderer
 # ==========================================================================
 class Renderer:
-    def __init__(self, museum, title_sub="PHASE 1  ·  Q-LEARNING THIEF", tile=None):
+    def __init__(self, museum, title_sub="PHASE 1  ·  Q-LEARNING THIEF", tile=None, offscreen=False):
         global T, K
         pygame.init()
         self.m = museum
@@ -302,8 +302,11 @@ class Renderer:
         K = T / 64
         self.bw, self.bh = museum.w * T, museum.h * T
         self.W, self.H = self.bw + cfg.SIDEBAR, self.bh
-        self.screen = pygame.display.set_mode((self.W, self.H))
-        pygame.display.set_caption("Midnight Heist")
+        if offscreen:                  # the web build draws into one fixed canvas itself
+            self.screen = pygame.Surface((self.W, self.H)).convert()
+        else:
+            self.screen = pygame.display.set_mode((self.W, self.H))
+            pygame.display.set_caption("Midnight Heist")
         self.board = pygame.Surface((self.bw, self.bh)).convert()
         self.dark = pygame.Surface((self.bw, self.bh), pygame.SRCALPHA)
         self.title_sub = title_sub
