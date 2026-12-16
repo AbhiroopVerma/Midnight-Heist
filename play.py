@@ -667,6 +667,7 @@ class Play:
         self._fps_t = []
         debug = self._web_debug()
         next_title = 0.0
+        self._fill_window()
         while not self.quit:
             for ev in pygame.event.get():
                 self.handle(ev)
@@ -689,6 +690,19 @@ class Play:
                 debug.document.title = (f"{fps:.1f} fps | tick {self.r.frame} | step {self.you.steps} | "
                                         f"key {getattr(self, 'last_key_name', '-')} | overlays {''.join(sorted(self.r.overlays))}")
             await asyncio.sleep(0)
+
+    @staticmethod
+    def _fill_window():
+        """pygbag draws the canvas at half the window until main.py returns (never,
+        for a game). Ask for the full window now."""
+        if sys.platform != "emscripten":
+            return
+        try:
+            import platform as web
+            web.window.config.gui_divider = 1
+            web.window.window_resize()
+        except Exception:
+            pass
 
     @staticmethod
     def _web_debug():

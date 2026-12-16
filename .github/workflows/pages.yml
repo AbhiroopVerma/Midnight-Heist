@@ -49,7 +49,7 @@ jobs:
       - name: Compile to WebAssembly
         run: pygbag --build --title "Midnight Heist" midnight-heist
 
-      - name: Keep the 16:9 shape in any browser window
+      - name: Full-window canvas, 16:9 kept in any browser window
         # pygbag stretches the canvas to 100% x 100% of the window. object-fit: contain
         # scales it to fit instead (letterboxed), so the museum never looks squashed.
         run: |
@@ -61,7 +61,12 @@ jobs:
                  "#infobox{background:#141a33!important;color:#e6e9f2!important;border-radius:10px;"
                  "font-family:system-ui,sans-serif!important}</style>")
           assert "</head>" in html
-          open(p, "w", encoding="utf-8").write(html.replace("</head>", css + "</head>", 1))
+          html = html.replace("</head>", css + "</head>", 1)
+          # pygbag starts with gui_divider 2 (canvas at HALF the window width) and only
+          # switches to 1 after main.py returns, which a game loop never does. Start at 1.
+          assert "gui_divider : 2," in html
+          html = html.replace("gui_divider : 2,", "gui_divider : 1,", 1)
+          open(p, "w", encoding="utf-8").write(html)
           print("patched", p)
           PY
 
