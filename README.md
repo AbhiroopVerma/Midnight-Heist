@@ -8,7 +8,8 @@ A tabular reinforcement-learning agent has to cross a guarded hall, slip past a 
 vault searchlight, grab the gold and climb out the hatch without ever stepping into the light.
 It learns all of it from +10 for escaping and -10 for getting caught. Three museums to rob, and
 in Phase 3 the guard gets a brain too. In Phase 4 the Q-table is replaced by **14 numbers**, and the
-thief robs the Grand Museum: two guards, two searchlights, laser grids and bonus jewels.
+thief robs the Grand Museum: two guards, two searchlights, laser grids and bonus jewels. In
+Phase 5 **you** play against it.
 
 Built from scratch with `numpy` + `pygame` while working through Sutton & Barto.
 
@@ -16,7 +17,8 @@ Built from scratch with `numpy` + `pygame` while working through Sutton & Barto.
 
 ```bash
 pip install -r requirements.txt
-python watch.py            # trained brains are included, so this works straight away
+python play.py             # YOU vs THE AI: the Heist Tour, 5 museums, best of 5
+python watch.py            # or just watch: trained brains are included
 python train.py            # or train your own: about a minute, 60,000 nights of practice
 ```
 
@@ -181,6 +183,53 @@ What each idea buys (Grand Museum, 3 seeds):
 
 In the game the sidebar shows **WHY THAT MOVE**: the 4 features that pushed q up or down the most.
 
+## Phase 5: you vs the AI
+
+![you vs the AI](assets/phase5.gif)
+
+```bash
+python play.py                    # Heist Tour: one night in each museum, race the AI's ghost, Penthouse finale
+python play.py --map grand        # best of 5 in one museum
+python play.py --map penthouse    # you're the thief, vs the guard that learned to hunt (Phase 3)
+python play.py --as guard         # you're the guard; the league thief tries to rob you
+python play.py --easy --coach     # danger preview + coach on from the start
+```
+
+**The race.** Same night, same security, two thieves: you and the AI's ghost (pink). It's turn-based,
+so every key you press, the ghost moves too. Heist score = **1000** for escaping **+ 250** per jewel
+**- 5** per step, and busted = 0. Higher score takes the night.
+
+**The finale** is the Penthouse, where the guard has a brain (Phase 3). The thief wins by getting out,
+the guard by stopping it. With `--as guard` you swap seats.
+
+**The AI grades every move you make** with its own Q-values, chess.com style. It's the advantage
+`A(s, a) = q(s, a) - max q(s, ·)`:
+
+| Rating | Means |
+| --- | --- |
+| BRILLIANT | the only move that keeps you alive (every other one is 4+ worse), and you found it |
+| BEST | exactly what the AI would do |
+| GOOD | within 0.5 of the AI's choice |
+| RISKY | the AI thinks you gave away value |
+| BLUNDER | the AI thinks that move gets you caught |
+
+After each night you get an accuracy score ("89% like the AI").
+
+| Key | Does |
+| --- | --- |
+| arrows / WASD | move (as guard: you face where you walk) |
+| `SPACE` | wait (thief) / turn 90° (guard) |
+| `C` | **danger preview** (easy mode): hatched tiles = lit after your next move |
+| `Q` | **coach**: the AI's Q-values for *your* exact spot |
+| `L` `H` `P` | lit tiles / value heatmap / policy arrows |
+| `1` `2` `3` | speed |
+| `N` | new match |
+| `M` | mute (all sounds are synthesised in `sounds.py`, no audio files) |
+
+Every real night goes into `logs/scores.csv`; the sidebar shows your all-time record vs the AI and your
+best heist score per museum. `--autopilot 0.05` lets the AI's brain play your seat with 5% random moves.
+That's how the demo video was made, and those nights are never saved to the record.
+
 ## Files
 
 ```
@@ -199,6 +248,10 @@ fx.py              easing, particles, stamps, light textures
 phase4.py          Phase 4: linear brains, table vs linear, transfer, ablations + plots
 features.py        Phase 4: the 14 features (incl. 6-step survival lookahead)
 agents/linear.py   Phase 4: LinearAgent, semi-gradient Q-learning, explain()
+play.py            Phase 5: you vs the AI (race, duel, guard seat, move ratings, coach)
+match.py           Phase 5: heist score, best-of-5 match, scores.csv
+sounds.py          Phase 5: synthesised sound effects (numpy -> pygame.mixer)
+recorder.py        mp4 / GIF recording
 plots.py           Phase 1 learning curves
 tests/             rule tests
 ```
@@ -211,6 +264,6 @@ tests/             rule tests
 - [x] Phase 3: the guard learns too (arms race, league, exploitability)
 - [x] Three museums + the Penthouse arena
 - [x] Phase 4: the Grand Museum (lasers, jewels, 2 guards), linear function approximation (Ch 9-10)
-- [ ] Phase 5: you vs the AI
+- [x] Phase 5: you vs the AI (Heist Tour, race the ghost, guard seat, move ratings, coach)
 
 Fonts: Anton and Fira Sans (SIL Open Font License, see `assets/fonts`).

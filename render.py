@@ -327,6 +327,7 @@ class Renderer:
         self.footprint = self._bake_footprint()
         self.lit_marker = self._bake_lit_marker(C["cone"])
         self.search_marker = self._bake_lit_marker(C["search"])
+        self.preview_marker = self._bake_preview_marker()
         self.dark_static = pygame.Surface((self.bw, self.bh), pygame.SRCALPHA)
         self.dark_static.fill((3, 5, 14, AMBIENT))
         self.dark_static.blit(self.art.static_light, (0, 0), special_flags=pygame.BLEND_RGBA_SUB)
@@ -346,6 +347,7 @@ class Renderer:
         self.L_led = fx.radial_light(int(0.6 * T), (255, 40, 60), peak=0.6, power=1.5, add=0.9)
         self.L_flash = fx.radial_light(int(2.8 * T), (255, 255, 255), peak=1.0, power=1.2, add=0.9)
         self._ray_cache = {}
+        self.race_sub = "BEST BRAIN: {o} ON STEP {s}"
         self.L_jewel = fx.radial_light(int(1.0 * T), (170, 220, 255), peak=0.6, power=1.5, add=0.4)
         self.laser_glow = {g: self._bake_laser(tiles) for g, tiles in getattr(museum, "laser_tiles", {}).items()}
 
@@ -468,6 +470,16 @@ class Renderer:
         for (cx, cy, sx, sy) in ((i, i, 1, 1), (T - i - 1, i, -1, 1), (i, T - i - 1, 1, -1), (T - i - 1, T - i - 1, -1, -1)):
             pygame.draw.line(s, col, (cx, cy), (cx + sx * L, cy), 2)
             pygame.draw.line(s, col, (cx, cy), (cx, cy + sy * L), 2)
+        return s
+
+    def _bake_preview_marker(self):
+        """Easy mode (C): diagonal red hatching on tiles that will be lit NEXT turn."""
+        s = pygame.Surface((T, T), pygame.SRCALPHA)
+        s.fill((255, 60, 80, 26))
+        step = max(6, int(10 * K))
+        for o in range(-T, T, step):
+            pygame.draw.line(s, (255, 90, 110, 120), (o, T), (o + T, 0), max(1, int(2 * K)))
+        pygame.draw.rect(s, (255, 90, 110, 150), s.get_rect(), max(1, int(1.5 * K)))
         return s
 
     def _bake_grain(self):
@@ -635,7 +647,7 @@ class Renderer:
             self._deferred = None
             word, col = {"caught": ("BUSTED", C["bad"]), "escape": ("CLEAN GETAWAY", C["door_open"]),
                          "timeout": ("TOO SLOW", (190, 196, 214))}[outcome]
-            self.fx.stamp = fx.Stamp(word, f"BEST BRAIN: {outcome.upper()} ON STEP {main.outcome_step}", col, angle=-5)
+            self.fx.stamp = fx.Stamp(word, self.race_sub.format(o=outcome.upper(), s=main.outcome_step), col, angle=-5)
             self.letter_target = 1.0
 
     def _fire_outcome(self, th, outcome):
@@ -939,6 +951,11 @@ class Renderer:
                         mk.set_alpha(int(255 * a))
                         b.blit(mk, (tile[0] * T, tile[1] * T))
 
+        if "C" in self.overlays and hud.get("preview"):
+            self.preview_marker.set_alpha(int(150 + 90 * math.sin(self.frame * 0.12)))
+            for tile in hud["preview"]:
+                b.blit(self.preview_marker, (tile[0] * T, tile[1] * T))
+
         # ---- gem, rope, characters, turret, neon ------------------------------
         bob = math.sin(self.frame * 0.06) * 2.5 * K
         if self.gold_present:
@@ -973,6 +990,8 @@ class Renderer:
         for x_, y_, a_, mv_ in gposes:
             gspr = guard_sprite(a_, t, mv_)
             b.blit(gspr, (x_ - gspr.get_width() / 2, y_ - gspr.get_height() / 2))
+        if hud.get("guard_label"):                       # Phase 5: you're the guard
+            self._draw_label(b, hud["guard_label"], gposes[0][0], gposes[0][1] - 44 * K, C["cone"], 255)
         for s_, a_ in zip(self.searches, sangs):
             tspr = turret_sprite(a_)
             b.blit(tspr, (s_.p[0] - tspr.get_width() / 2, s_.p[1] - tspr.get_height() / 2))
@@ -1349,9 +1368,22 @@ class Renderer:
                 s.blit(fx.text("ui", 12, line, C["text_dim"]), (x, y + 6))
                 y += 18
                 used += 18
-            y += max(0, 158 - used)
-        else:
-            self._section(s, "WHAT THE THIEF IS THINKING", x, y)
+            y += max(0, hud.get("ghost_pad", 158) - used)
+            if "ghost_pad" in hud:
+                y += 10
+        if hud.get("rating"):                         # Phase 5: the AI grades your moves
+            self._section(s, "THE AI RATES YOUR LAST MOVE", x, y)
+            y += 22
+            lab, colr, detail = hud["rating"]
+            rt_ = fx.text("title", 26, lab, colr)
+            s.blit(rt_, (x, y - 2))
+            s.blit(fx.text("ui", 12, detail, C["text_dim"]), (x + rt_.get_width() + 12, y + 12))
+            y += 38
+            if hud.get("accuracy"):
+                s.blit(fx.text("ui_semi", 12, hud["accuracy"], C["text_dim"]), (x, y))
+                y += 24
+        if not hud.get("ghosts") or hud.get("coach"):
+            self._section(s, hud.get("q_title", "WHAT THE THIEF IS THINKING"), x, y)
             y += 24
             q, act = hud.get("q"), hud.get("action")
             if hud.get("brainless"):
@@ -1407,7 +1439,7 @@ class Renderer:
         # ---- the guard's brain (Phase 3) ----
         gq = hud.get("guard_q")
         if gq is not None:
-            self._section(s, "WHAT THE GUARD IS THINKING", x, y)
+            self._section(s, hud.get("gq_title", "WHAT THE GUARD IS THINKING"), x, y)
             y += 22
             glo, ghi = float(np.min(gq)), float(np.max(gq))
             gspan = (ghi - glo) or 1.0
@@ -1426,7 +1458,7 @@ class Renderer:
             y += 60
 
         # ---- security feed ----
-        if roomy and gq is None:
+        if roomy and gq is None and not hud.get("compact"):
             self._section(s, "SECURITY FEED", x, y)
             y += 22
             names = {"N": "NORTH", "E": "EAST", "S": "SOUTH", "W": "WEST"}
@@ -1452,19 +1484,22 @@ class Renderer:
             y += 8
 
         # ---- scoreboard ----
-        self._section(s, "SCOREBOARD", x, y)
-        y += 20
-        sb = hud.get("score", {"escape": 0, "caught": 0, "timeout": 0, "history": []})
-        for j, (key, lab, colx) in enumerate((("escape", "ESCAPED", C["good"]), ("caught", "BUSTED", C["bad"]), ("timeout", "TOO SLOW", C["meh"]))):
-            s.blit(fx.text("title", 30, str(sb[key]), colx), (x + j * 112, y))
-            s.blit(fx.text("ui_semi", 10, lab, C["text_faint"], spacing=1), (x + j * 112, y + 42))
-        y += 62
-        for j, o in enumerate(sb["history"][-26:]):
-            aa_circle(s, {"escape": C["good"], "caught": C["bad"]}.get(o, C["meh"]), (x + 6 + j * 12.4, y + 5), 4)
-        y += 20
+        if hud.get("match"):
+            y = self._draw_match(s, hud["match"], x, y)
+        else:
+            self._section(s, "SCOREBOARD", x, y)
+            y += 20
+            sb = hud.get("score", {"escape": 0, "caught": 0, "timeout": 0, "history": []})
+            for j, (key, lab, colx) in enumerate((("escape", "ESCAPED", C["good"]), ("caught", "BUSTED", C["bad"]), ("timeout", "TOO SLOW", C["meh"]))):
+                s.blit(fx.text("title", 30, str(sb[key]), colx), (x + j * 112, y))
+                s.blit(fx.text("ui_semi", 10, lab, C["text_faint"], spacing=1), (x + j * 112, y + 42))
+            y += 62
+            for j, o in enumerate(sb["history"][-26:]):
+                aa_circle(s, {"escape": C["good"], "caught": C["bad"]}.get(o, C["meh"]), (x + 6 + j * 12.4, y + 5), 4)
+            y += 20
 
         # ---- learning curve ----
-        if self.curve and self.H - y > 150:
+        if self.curve and self.H - y > 150 and not hud.get("match"):
             self._section(s, self.curve_title, x, y)
             y += 20
             box = pygame.Rect(x, y, 324, 54)
@@ -1487,11 +1522,11 @@ class Renderer:
             y += 74
 
         # ---- controls ----
-        keys = [("SPACE", "pause"), ("1-4", "speed"), ("N", "next"), ("M", "museum"), ("H", "values"),
-                ("P", "policy"), ("V", "visits"), ("L", "light"), ("R", "rec"), ("ESC", "quit")]
+        keys = hud.get("keys") or [("SPACE", "pause"), ("1-4", "speed"), ("N", "next"), ("M", "museum"), ("H", "values"),
+                                   ("P", "policy"), ("V", "visits"), ("L", "light"), ("R", "rec"), ("ESC", "quit")]
         cx, cy = x, max(y, self.H - 90)
         for kname, lab in keys:
-            on = len(kname) == 1 and kname in self.overlays
+            on = len(kname) == 1 and (kname in self.overlays or kname in hud.get("keys_on", ()))
             kt = fx.text("ui_bold", 10, kname, C["text"])
             lt = fx.text("ui", 11, lab, C["thief"] if on else C["text_dim"])
             w = kt.get_width() + 10 + 5 + lt.get_width() + 12
@@ -1503,6 +1538,39 @@ class Renderer:
             s.blit(kt, (kr.x + 5, kr.y + 3))
             s.blit(lt, (kr.right + 5, kr.y + 2))
             cx += w
+
+    def _draw_match(self, s, m, x, y):
+        """Phase 5: YOU 2 - 1 AI, one dot per night, best of 5."""
+        self._section(s, m.get("title", "THE MATCH  ·  BEST OF 5"), x, y)
+        y += 22
+        you_c, ai_c = C["thief"], (255, 110, 180)
+        s.blit(fx.text("ui_bold", 12, m.get("you_name", "YOU"), you_c, spacing=2), (x, y + 2))
+        s.blit(fx.text("title", 44, str(m["you"]), you_c), (x, y + 16))
+        an = fx.text("ui_bold", 12, m.get("ai_name", "THE AI"), ai_c, spacing=2)
+        s.blit(an, (x + 324 - an.get_width(), y + 2))
+        ta = fx.text("title", 44, str(m["ai"]), ai_c)
+        s.blit(ta, (x + 324 - ta.get_width(), y + 16))
+        dots = list(m["nights"]) + [None] * (m["best_of"] - len(m["nights"]))
+        labels = m.get("labels") or []
+        span = 324 - 2 * 64 if not labels else 324
+        x0 = x + (64 if not labels else 0)
+        for i, w in enumerate(dots):
+            cx = x0 + span * (i + 0.5) / len(dots)
+            cy = y + 40 if not labels else y + 74
+            col = {"you": you_c, "ai": ai_c, "draw": C["meh"]}.get(w, (52, 60, 96))
+            if w is None:
+                pygame.draw.circle(s, col, (int(cx), cy), 8, 2)
+            else:
+                aa_circle(s, col, (cx, cy), 8)
+            if i < len(labels):
+                lt = fx.text("ui", 9, labels[i], C["text_faint"] if i != m.get("current") else C["text"])
+                s.blit(lt, (cx - lt.get_width() / 2, cy + 13))
+        y += 80 if not labels else 106
+        for key in ("line", "line2"):
+            if m.get(key):
+                s.blit(fx.text("ui_semi", 12, m[key], C["text_dim"] if key == "line" else C["gold"]), (x, y))
+                y += 20
+        return y + 4
 
     # ======================================================================
     # Intro card
