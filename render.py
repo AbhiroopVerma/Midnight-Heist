@@ -1097,13 +1097,18 @@ class Renderer:
                 self.fx.burst(ex, ey, 2, (255, 80, 110), speed=2 * K, life=14, size=1.6 * K)
 
     def _bloom(self, b):
-        """Bright things bleed light: shrink, keep only the brightest, blur, add back."""
-        q = pygame.transform.smoothscale(b, (self.bw // 4, self.bh // 4))
-        q.fill((120, 120, 120), special_flags=pygame.BLEND_RGB_SUB)
-        e8 = pygame.transform.smoothscale(q, (self.bw // 12, self.bh // 12))
-        q = pygame.transform.smoothscale(e8, (self.bw // 4, self.bh // 4))
-        q.fill((210, 200, 190), special_flags=pygame.BLEND_RGB_MULT)
-        b.blit(pygame.transform.smoothscale(q, (self.bw, self.bh)), (0, 0), special_flags=pygame.BLEND_RGB_ADD)
+        """Bright things bleed light: shrink, keep only the brightest, blur, add back.
+        bloom_every > 1 (the web build) reuses the glow layer between redraws."""
+        self._bloom_n = getattr(self, "_bloom_n", 0) + 1
+        layer = getattr(self, "_bloom_layer", None)
+        if layer is None or self._bloom_n % getattr(self, "bloom_every", 1) == 0:
+            q = pygame.transform.smoothscale(b, (self.bw // 4, self.bh // 4))
+            q.fill((120, 120, 120), special_flags=pygame.BLEND_RGB_SUB)
+            e8 = pygame.transform.smoothscale(q, (self.bw // 12, self.bh // 12))
+            q = pygame.transform.smoothscale(e8, (self.bw // 4, self.bh // 4))
+            q.fill((210, 200, 190), special_flags=pygame.BLEND_RGB_MULT)
+            layer = self._bloom_layer = pygame.transform.smoothscale(q, (self.bw, self.bh))
+        b.blit(layer, (0, 0), special_flags=pygame.BLEND_RGB_ADD)
 
     def _camera(self, b):
         if self.zoom < 1.003:

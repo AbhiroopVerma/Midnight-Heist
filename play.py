@@ -244,6 +244,7 @@ class Play:
         self.last_rating = None
         self.auto_wait = 0
         self.night_done = False
+        self.held = False
 
     # ---- the AI's view of your position -------------------------------------------
     def coach_q(self):
@@ -535,12 +536,15 @@ class Play:
         return int(np.argmax(self.coach_q()))
 
     # ---- one frame ----------------------------------------------------------------
-    def frame(self):
+    def frame(self, draw=True):
+        """One game tick (1/60 s). draw=False runs the logic only: the browser
+        build uses that to catch up when it can't draw 60 frames a second."""
         r = self.r
         if self.phase == "intro":
             self.age += 1
             r.frame += 1
-            r.draw(0, {}, intro=self.age)
+            if draw:
+                r.draw(0, {}, intro=self.age)
             if self.age > 170:
                 self.phase, self.age = "fadein", 0
             return
@@ -564,15 +568,22 @@ class Play:
                 if fade >= 1:
                     self._after_outro()
                     return
-        frames = STEP_FRAMES[self.speed] if not self.you.done else AI_FRAMES[self.speed]
-        t = min(1.0, self.tween / frames)
-        r.draw(t, self.hud(), fade=fade)
+        if draw:
+            t = min(1.0, self.tween / self.step_frames())
+            r.draw(t, self.hud(), fade=fade)
+
+    def step_frames(self):
+        if self.you.done:
+            return AI_FRAMES[self.speed]
+        if self.held:                                # walking with a held key: brisker steps
+            return max(2, STEP_FRAMES[self.speed] * 2 // 3)
+        return STEP_FRAMES[self.speed]
 
     def _play_tick(self):
         r = self.r
         if r.ep_age < 30 or 0 <= r.alert_age < 14:
             return
-        frames = STEP_FRAMES[self.speed] if not self.you.done else AI_FRAMES[self.speed]
+        frames = self.step_frames()
         self.tween += 1
         if self.tween < frames:
             return
@@ -587,8 +598,11 @@ class Play:
         if not self.you.done:
             if self.args.autopilot is not None:
                 a = self.autopilot_move()
+            elif self.queue:
+                a, self.held = self.queue.pop(0), False
             else:
-                a = self.queue.pop(0) if self.queue else self.held_move()
+                a = self.held_move()
+                self.held = a is not None
             if a is None:
                 self.waiting = True
                 return
@@ -642,16 +656,27 @@ class Play:
         pygame.display.flip()
 
     async def run_async(self):
-        """The browser loop (pygbag): same game, but hands control back every frame."""
+        """The browser loop (pygbag). Fixed timestep: the game logic always runs at
+        60 ticks per real second; if the browser can only draw 15 frames a second,
+        each drawn frame runs 4 ticks. So walking, stamps and pauses take the same
+        real time on a slow laptop as on a fast one, just with fewer frames."""
         pygame.key.set_repeat()          # holding is handled by held_move(), not key-repeat events
-        clock = pygame.time.Clock()
+        self.r.bloom_every = 2
+        last, acc = time.perf_counter(), 0.0
         while not self.quit:
             for ev in pygame.event.get():
                 self.handle(ev)
-            self.frame()
-            self.sfx.frame += 1
-            self.present()
-            clock.tick(cfg.FPS)
+            now = time.perf_counter()
+            acc += min(0.25, now - last)
+            last = now
+            n = min(5, int(acc * cfg.FPS))
+            if n:
+                acc -= n / cfg.FPS
+                for i in range(n):
+                    self.frame(draw=(i == n - 1))
+                    self.sfx.frame += 1
+                self.r.bloom_every = 2
+                self.present()
             await asyncio.sleep(0)
 
     def run(self):
