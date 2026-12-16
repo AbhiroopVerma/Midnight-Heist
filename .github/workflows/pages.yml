@@ -49,6 +49,22 @@ jobs:
       - name: Compile to WebAssembly
         run: pygbag --build --title "Midnight Heist" midnight-heist
 
+      - name: Keep the 16:9 shape in any browser window
+        # pygbag stretches the canvas to 100% x 100% of the window. object-fit: contain
+        # scales it to fit instead (letterboxed), so the museum never looks squashed.
+        run: |
+          python - <<'PY'
+          p = "midnight-heist/build/web/index.html"
+          html = open(p, encoding="utf-8").read()
+          css = ("<style>canvas.emscripten{object-fit:contain!important;background:#04060e!important}"
+                 "body{background-color:#04060e!important}"
+                 "#infobox{background:#141a33!important;color:#e6e9f2!important;border-radius:10px;"
+                 "font-family:system-ui,sans-serif!important}</style>")
+          assert "</head>" in html
+          open(p, "w", encoding="utf-8").write(html.replace("</head>", css + "</head>", 1))
+          print("patched", p)
+          PY
+
       - name: What gets published
         run: ls -la midnight-heist/build/web
 

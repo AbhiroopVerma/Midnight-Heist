@@ -490,8 +490,9 @@ class Play:
             self.phase, self.age = "fadein", 0
             return True
         if k in KEYMAP and self.args.autopilot is None:
+            self.last_key = k
             if self.phase in ("play", "fadein") and not self.you.done:
-                self.queue = [KEYMAP[k]]                   # one buffered move: hold a key to keep walking
+                self.queue = [KEYMAP[k]]                   # a tap = exactly one move, even mid-animation
             elif self.phase == "matchover":
                 self.new_match()
             return True
@@ -510,6 +511,18 @@ class Play:
         elif k == pygame.K_n:
             self.new_match()
         return True
+
+    def held_move(self):
+        """Hold a key to keep walking: once a move finishes, whatever is still held
+        is the next move (the key pressed last wins if you hold two)."""
+        keys = pygame.key.get_pressed()
+        last = getattr(self, "last_key", None)
+        if last is not None and keys[last]:
+            return KEYMAP[last]
+        for k, a in KEYMAP.items():
+            if keys[k]:
+                return a
+        return None
 
     def autopilot_move(self):
         """DEMO only: the AI's own brain plays your seat, with some random moves."""
@@ -572,7 +585,10 @@ class Play:
                 self.phase, self.age = "outro", 0
             return
         if not self.you.done:
-            a = self.autopilot_move() if self.args.autopilot is not None else (self.queue.pop(0) if self.queue else None)
+            if self.args.autopilot is not None:
+                a = self.autopilot_move()
+            else:
+                a = self.queue.pop(0) if self.queue else self.held_move()
             if a is None:
                 self.waiting = True
                 return
@@ -627,7 +643,7 @@ class Play:
 
     async def run_async(self):
         """The browser loop (pygbag): same game, but hands control back every frame."""
-        pygame.key.set_repeat(200, 110)
+        pygame.key.set_repeat()          # holding is handled by held_move(), not key-repeat events
         clock = pygame.time.Clock()
         while not self.quit:
             for ev in pygame.event.get():
@@ -640,7 +656,7 @@ class Play:
 
     def run(self):
         clock = pygame.time.Clock()
-        pygame.key.set_repeat(200, 110)
+        pygame.key.set_repeat()
         running = True
         while running and not self.quit:
             for ev in pygame.event.get():

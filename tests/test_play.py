@@ -90,3 +90,28 @@ def test_one_full_night_headless():
     n = g.match.nights[0]
     assert n.you_outcome == "escape" and n.ai_outcome == "escape"   # same brain, no noise: a dead heat
     assert n.winner == "draw"
+
+
+def test_holding_a_key_keeps_walking(monkeypatch):
+    """No key-repeat events: holding RIGHT must keep the thief moving, step after
+    step, and letting go must stop it (no queued overshoot)."""
+    import pygame
+    import play
+    args = play.parse(["--map", "gallery", "--speed", "3", "--no-intro", "--seed", "0", "--mute", "--tile", "24"])
+    g = play.Play(args)
+    held = {"on": True}
+
+    class Keys:
+        def __getitem__(self, k):
+            return held["on"] and k == pygame.K_RIGHT
+
+    monkeypatch.setattr(pygame.key, "get_pressed", lambda: Keys())
+    g.last_key = pygame.K_RIGHT
+    for _ in range(200):
+        g.frame()
+    moved = g.you.steps
+    assert moved >= 5, f"holding RIGHT only made {moved} moves"
+    held["on"] = False
+    for _ in range(60):
+        g.frame()
+    assert g.you.steps <= moved + 1                 # at most the move already under way
