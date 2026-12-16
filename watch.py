@@ -3,6 +3,8 @@ watch.py: watch your thief pull off the heist.
 
     python watch.py                     # the trained thief in the Grand Gallery
     python watch.py --map library       # other museums: gallery / atrium / library  (or press M)
+    python watch.py --map grand         # Phase 4: the Grand Museum, linear brain (14 numbers)
+    python watch.py --linear            # Phase 4 brain on any museum (it's never seen most of them)
     python watch.py --arena             # Phase 3: thief vs a guard that LEARNED to hunt
     python watch.py --arena --round 3   # an earlier generation of the arms race
     python watch.py --random            # Phase 0: a thief with no brain at all
@@ -31,6 +33,8 @@ def parse():
     p = argparse.ArgumentParser(description="Watch Midnight Heist")
     p.add_argument("--map", default=None, help="gallery / atrium / library")
     p.add_argument("--ckpt", default=None, help="a specific thief checkpoint")
+    p.add_argument("--linear", action="store_true", help="Phase 4: the 14-feature linear brain")
+    p.add_argument("--brain", default="universal", help="linear: which museum's brain (default: trained on all four)")
     p.add_argument("--arena", action="store_true", help="Phase 3: thief vs learned guard (run arena.py first)")
     p.add_argument("--league", action="store_true", help="arena: use the league-trained brains")
     p.add_argument("--round", type=int, default=None, help="arena: which generation (default: final)")
@@ -60,6 +64,7 @@ import pygame               # noqa: E402
 
 import config as cfg        # noqa: E402
 cfg.MAPS = dict(cfg.MAPS)
+from agents.linear import LinearAgent   # noqa: E402
 from agents.tabular import QAgent   # noqa: E402
 from env import HeistEnv, Museum    # noqa: E402
 from render import Renderer         # noqa: E402
@@ -178,6 +183,16 @@ class Director:
             qfunc = self.agents[-1].q
             subtitle = f"{title}  ·  GHOST RACE"
             curve = self._load_curve()
+        elif self._use_linear(args, map_name):
+            path = args.ckpt or self._linear_path(args.brain if args.linear else map_name)
+            ag = LinearAgent.load(path, self.museum)
+            self.agents, self.labels, self.tints, self.alphas = [ag], [None], [None], [255]
+            qfunc = ag.q
+            src = str(ag.meta.get("trained_on", "?"))
+            seen = map_name in src.split(",")
+            subtitle = f"{title.replace('THE ', '')}  ·  {'LINEAR BRAIN' if seen else 'NEVER SEEN IT'}"
+            self.linear_src = src
+            curve, curve_title = self._linear_curve(), "HOW IT LEARNED  (GRAND MUSEUM, WIN RATE)"
         else:
             path = args.ckpt or os.path.join(CK, f"{map_name}_thief_q_final.npz")
             if not os.path.exists(path):
@@ -208,6 +223,28 @@ class Director:
         self.start_night()
 
     # ---- data -------------------------------------------------------------
+    @staticmethod
+    def _linear_path(name):
+        path = os.path.join(CK, f"{name}_thief_linear.npz")
+        if not os.path.exists(path):
+            sys.exit(f"No linear brain at {path}. Run `python phase4.py` first (about 10 minutes).")
+        return path
+
+    @staticmethod
+    def _use_linear(args, map_name):
+        if args.linear or (args.ckpt and "linear" in args.ckpt):
+            return True
+        return not args.ckpt and not os.path.exists(os.path.join(CK, f"{map_name}_thief_q_final.npz"))
+
+    def _linear_curve(self):
+        path = os.path.join(HERE, "logs", "phase4_results.json")
+        if not os.path.exists(path):
+            return []
+        import json
+        with open(path) as f:
+            c = json.load(f)["big"]["linear"][0]
+        return [(e, w) for e, w, _ in c]
+
     def _default_ghosts(self):
         """An early brain, the last one before it figured the museum out, and the final one."""
         m = self.map_name
@@ -268,6 +305,7 @@ class Director:
         self.ret = 0.0
         self.last_q, self.last_a = None, None
         self.last_gq, self.last_ga = None, None
+        self.last_why = None
         self.r.new_episode([self.museum.spawn] * len(self.envs), self.labels, self.tints, self.alphas,
                            snap=self.envs[-1].snapshot())
         if self.agents[-1] is not None:
@@ -292,6 +330,8 @@ class Director:
             else:
                 q = ag.q(s).copy()
                 a = ag.act(s, greedy=self.mode != "duel")
+                if i == len(self.envs) - 1 and isinstance(ag, LinearAgent):
+                    self.last_why = ag.explain(s, a, top=4)
             p = env.snapshot()
             ga = None
             if self.guard_agent is not None:
@@ -346,7 +386,7 @@ class Director:
         h = {"episode": self.nights + 1, "step": main.steps, "status": self.status(),
              "ret": self.ret, "q": self.last_q, "action": self.last_a, "score": self.score,
              "badge": "  ".join(badge), "brainless": self.args.random, "state": main.state(),
-             "max_steps": self.max_steps}
+             "max_steps": self.max_steps, "why": self.last_why}
         if self.guard_agent is not None:
             h["guard_q"], h["guard_action"], h["guard_mode"] = self.last_gq, self.last_ga, "HUNTING"
             tr, gg = self.gens
@@ -474,7 +514,10 @@ class Director:
 
 
 def trained_maps():
-    return [m for m in cfg.HEIST_MAPS if os.path.exists(os.path.join(CK, f"{m}_thief_q_final.npz"))]
+    return [m for m in cfg.HEIST_MAPS + cfg.BIG_MAPS
+            if os.path.exists(os.path.join(CK, f"{m}_thief_q_final.npz"))
+            or os.path.exists(os.path.join(CK, "universal_thief_linear.npz"))
+            or os.path.exists(os.path.join(CK, f"{m}_thief_linear.npz"))]
 
 
 def main(args):

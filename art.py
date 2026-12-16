@@ -257,7 +257,7 @@ class MuseumArt:
             if (zone == codes[name]).any():
                 floor = np.where((zone == codes[name])[..., None], fn(w, h, T, rng), floor)
         self.zone = zone
-        special = set(museum.columns) | set(museum.statues) | set(museum.shelves) | {museum.search}
+        special = set(museum.columns) | set(museum.statues) | set(museum.shelves) | set(museum.turrets)
         capmask = np.zeros((w, h), bool)
         wallmask = np.zeros((w, h), np.float32)
         for (x, y) in museum.walls:
@@ -286,6 +286,7 @@ class MuseumArt:
         self._draw_columns()
         self._draw_statues(prng)
         self._draw_search_base()
+        self._draw_laser_rails()
         self._skylight_light()
         # cut the glow layer into small pieces so drawing it each frame is cheap
         self.glow_pieces = []
@@ -301,7 +302,7 @@ class MuseumArt:
         return (x, y) in self.m.columns
 
     def _special(self, x, y):
-        return (x, y) in self.m.columns or (x, y) in self.m.statues or (x, y) in self.m.shelves or (x, y) == self.m.search
+        return (x, y) in self.m.columns or (x, y) in self.m.statues or (x, y) in self.m.shelves or (x, y) in self.m.turrets
 
     def _add_light(self, surf, cx, cy):
         self.static_light.blit(surf, (cx - surf.get_width() / 2, cy - surf.get_height() / 2),
@@ -573,10 +574,39 @@ class MuseumArt:
             self._add_light(fx.radial_light(int(T * 0.75), (210, 220, 255), peak=0.45, power=1.5, add=0.3), cx, Y + T * 0.35)
 
     def _draw_search_base(self):
-        if not self.m.search:
-            return
+        for pos in self.m.turrets:
+            self._draw_one_base(pos)
+
+    def _draw_laser_rails(self):
+        """Each laser row gets a steel floor channel and an emitter post at both
+        ends, so you can see the trap even when the beam is off."""
         T, k = self.T, self.k
-        x, y = self.m.search
+        for g, tiles in self.m.laser_tiles.items():
+            xs = sorted(tiles)
+            horiz = len({y for _, y in xs}) == 1
+            for (x, y) in xs:
+                r = pygame.Rect(x * T, y * T, T, T)
+                if horiz:
+                    ch = pygame.Rect(r.x, r.centery - int(3 * k), T, int(6 * k))
+                else:
+                    ch = pygame.Rect(r.centerx - int(3 * k), r.y, int(6 * k), T)
+                pygame.draw.rect(self.bg, (16, 18, 26), ch)
+                pygame.draw.rect(self.bg, (70, 76, 96), ch, max(1, int(1 * k)))
+            a, b = xs[0], xs[-1]
+            ends = ([(a[0] - 0.5, a[1]), (b[0] + 0.5, b[1])] if horiz else [(a[0], a[1] - 0.5), (b[0], b[1] + 0.5)])
+            for ex, ey in ends:
+                cx, cy = int((ex + 0.5) * T), int((ey + 0.5) * T)
+                body = pygame.Rect(0, 0, int(T * 0.34), int(T * 0.34))
+                body.center = (cx, cy)
+                pygame.draw.rect(self.bg, (34, 36, 46), body, border_radius=int(5 * k))
+                pygame.draw.rect(self.bg, (150, 40, 60), body, max(1, int(2 * k)), border_radius=int(5 * k))
+                pygame.draw.circle(self.bg, (255, 70, 90), (cx, cy), max(2, int(4 * k)))
+                self.glow.blit(fx.radial_light(int(T * 0.3), (255, 60, 80), peak=0.6, power=1.6, add=0.4),
+                               (cx - int(T * 0.3), cy - int(T * 0.3)))
+
+    def _draw_one_base(self, pos):
+        T, k = self.T, self.k
+        x, y = pos
         cx, cy = x * T + T // 2, y * T + T // 2
         sh = pygame.Surface((T, T // 2), pygame.SRCALPHA)
         pygame.draw.ellipse(sh, (0, 0, 0, 140), sh.get_rect())

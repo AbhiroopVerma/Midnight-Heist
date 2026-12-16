@@ -93,6 +93,39 @@ MAPS = {
         rugs=[(14, 11, 17, 12)],
         max_steps=150, episodes=80_000,
     ),
+    "grand": dict(
+        title="THE GRAND MUSEUM",
+        blurb="Nine rooms, two guards, two searchlights, laser grids and three bonus jewels. Phase 4.",
+        layout="""
+##############################
+#S.......#..........#.......E#
+#........#......*...#........#
+#...........P....P..#..C..C..#
+#........#..........#........#
+#........#..........#........#
+####.#########..#########.####
+#........#..........#........#
+#.BB..BB.#..........#...a....#
+#.BB..BB.....CPPC.......a....#
+#.BB..BB.#..........#...a....#
+#........#..........#........#
+####.#########..#########.####
+#........#..bbbbbb..#........#
+#.....P..#.K......K.#........#
+#............................#
+#..*.....#....$.....#..P..*..#
+#........#..........#........#
+##############################""",
+        zones=[("marble", 10, 1, 19, 11), ("steel", 10, 13, 19, 17), ("carpet", 1, 7, 8, 11),
+               ("carpet", 1, 13, 8, 17), ("parquet", 0, 0, 29, 18)],
+        patrols=[[(11, 8), (18, 8), (18, 10), (11, 10)],      # the rotunda: 22-step loop
+                 [(22, 7), (27, 7), (27, 11), (22, 11)]],     # the east gallery: 22-step loop
+        patrol_offsets=[0, 11],
+        holds=[2, 3], search_offsets=[0, 5],                  # two vault searchlights
+        lasers={"a": (8, 4, 0), "b": (6, 3, 1)},              # (period, steps on, offset)
+        rugs=[(2, 2, 5, 3), (22, 13, 27, 14), (11, 2, 18, 4)],
+        max_steps=250, episodes=0,
+    ),
     "penthouse": dict(
         title="THE PENTHOUSE",
         blurb="Phase 3. No patrol route: this guard has a brain, and it's learning to hunt you.",
@@ -113,7 +146,8 @@ MAPS = {
         max_steps=80, episodes=0,
     ),
 }
-HEIST_MAPS = ["gallery", "atrium", "library"]
+HEIST_MAPS = ["gallery", "atrium", "library"]       # small enough for a Q-table
+BIG_MAPS = ["grand"]                                # Phase 4: features + linear Q
 DEFAULT_MAP = "gallery"
 
 # Directions. Index = direction id.
@@ -139,6 +173,7 @@ CONE_DEPTH = 3
 R_ESCAPE = 10.0
 R_CAUGHT = -10.0
 R_GOLD = 2.0
+R_GEM = 3.0                # bonus jewels: optional, worth a detour?
 R_STEP = -0.01
 
 # --------------------------------------------------------------------------

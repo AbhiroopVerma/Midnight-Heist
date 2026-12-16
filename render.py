@@ -228,9 +228,35 @@ def draw_gem(surf, cx, cy, scale=1.0, alpha=255):
     pygame.draw.aaline(surf, (255, 246, 200), P[0], P[3])
 
 
+def draw_jewel(surf, cx, cy, color, scale=1.0, alpha=255):
+    """A cut gemstone (the bonus jewels, not the main prize): an octagon with a table."""
+    k = scale * K
+    R_, r_ = 10 * k, 5.5 * k
+    outer = [(cx + math.cos(a) * R_, cy + math.sin(a) * R_ * 0.92) for a in [i * math.pi / 4 + math.pi / 8 for i in range(8)]]
+    inner = [(cx + math.cos(a) * r_, cy - 1.5 * k + math.sin(a) * r_ * 0.9) for a in [i * math.pi / 4 + math.pi / 8 for i in range(8)]]
+    dark = tuple(int(c * 0.45) for c in color)
+    light = tuple(min(255, int(c * 0.6 + 110)) for c in color)
+    aa_poly(surf, (*dark, alpha), outer)
+    for i in range(8):                               # facets: alternate light and dark
+        col = color if i % 2 else light if i < 4 else dark
+        aa_poly(surf, (*col, alpha), [outer[i], outer[(i + 1) % 8], inner[(i + 1) % 8], inner[i]])
+    aa_poly(surf, (*light, alpha), inner)
+    aa_circle(surf, (255, 255, 255, alpha), (cx - 2.5 * k, cy - 4 * k), max(1.2, 1.8 * k))
+
+
+JEWEL_COLORS = [(80, 200, 255), (255, 80, 170), (120, 255, 150), (200, 130, 255)]
+
+
 # ==========================================================================
 # Views: what the renderer remembers between frames
 # ==========================================================================
+WHY_NAMES = {"bias": "baseline", "fatal": "walks into a light", "lit_soon": "light coming here next",
+             "doomed": "dead end: no way out", "near_light": "close to a light", "progress": "gets closer",
+             "distance": "how far to go", "progress_gold": "closer, with the loot", "grab_gold": "grabs the gold",
+             "escape": "escapes!", "jewel_progress": "closer to a jewel", "grab_jewel": "grabs a jewel",
+             "guard_close": "a guard is near", "wait": "waits"}
+
+
 class ThiefView:
     def __init__(self, tile, tint=None, label=None, alpha=255, main=True):
         self.p0 = self.p1 = center(tile)
@@ -245,6 +271,7 @@ class ThiefView:
         self.end_age = 0
         self.outcome_step = 0
         self.gold_now = False
+        self.gem_now = None
 
 
 class GuardView:
@@ -319,6 +346,8 @@ class Renderer:
         self.L_led = fx.radial_light(int(0.6 * T), (255, 40, 60), peak=0.6, power=1.5, add=0.9)
         self.L_flash = fx.radial_light(int(2.8 * T), (255, 255, 255), peak=1.0, power=1.2, add=0.9)
         self._ray_cache = {}
+        self.L_jewel = fx.radial_light(int(1.0 * T), (170, 220, 255), peak=0.6, power=1.5, add=0.4)
+        self.laser_glow = {g: self._bake_laser(tiles) for g, tiles in getattr(museum, "laser_tiles", {}).items()}
 
         self.zoom = 1.0
         self.zoom_target = 1.0
@@ -343,6 +372,35 @@ class Renderer:
     # ======================================================================
     # Baking (done once)
     # ======================================================================
+    def _bake_laser(self, tiles):
+        """One laser group: (light surface for the darkness layer, its top-left,
+        the two beam end points). The light is a blurred line: soft red spill."""
+        xs = sorted(tiles)
+        horiz = len({y for _, y in xs}) == 1
+        a, b = xs[0], xs[-1]
+        if horiz:
+            p0, p1 = ((a[0]) * T, (a[1] + 0.5) * T), ((b[0] + 1) * T, (b[1] + 0.5) * T)
+        else:
+            p0, p1 = ((a[0] + 0.5) * T, (a[1]) * T), ((b[0] + 0.5) * T, (b[1] + 1) * T)
+        pad = int(0.9 * T)
+        x0, y0 = int(min(p0[0], p1[0])) - pad, int(min(p0[1], p1[1])) - pad
+        w, h = int(abs(p1[0] - p0[0])) + 2 * pad, int(abs(p1[1] - p0[1])) + 2 * pad
+        ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
+        ax, ay, bx, by = p0[0] - x0, p0[1] - y0, p1[0] - x0, p1[1] - y0
+        L2 = (bx - ax) ** 2 + (by - ay) ** 2
+        u = np.clip(((xs - ax) * (bx - ax) + (ys - ay) * (by - ay)) / L2, 0, 1)
+        d = np.hypot(xs - (ax + u * (bx - ax)), ys - (ay + u * (by - ay)))
+        inten = 0.5 * np.exp(-(d / (0.42 * T)) ** 2) + 0.5 * np.exp(-(d / (0.09 * T)) ** 2)
+        mask = pygame.Surface((w, h), pygame.SRCALPHA)
+        rgb = pygame.surfarray.pixels3d(mask)
+        for i, c in enumerate((255, 40, 70)):
+            rgb[..., i] = (c * inten * 0.85).T.astype(np.uint8)
+        del rgb
+        al = pygame.surfarray.pixels_alpha(mask)
+        al[:] = (235 * inten).T.astype(np.uint8)
+        del al
+        return mask, (x0, y0), p0, p1
+
     def _bake_shadow(self):
         w, h = int(46 * K), int(20 * K)
         s = pygame.Surface((w, h), pygame.SRCALPHA)
@@ -439,6 +497,7 @@ class Renderer:
     # ======================================================================
     def set_brain(self, qfunc=None, visits=None, curve=None, mark=None, curve_title=None):
         self.qfunc, self.visits = qfunc, visits
+        self._qmap_key = None
         self.curve, self.curve_mark = curve or [], mark
         self.curve_title = curve_title or "HOW IT LEARNED  (GREEDY WIN RATE)"
 
@@ -451,11 +510,26 @@ class Renderer:
         self.thieves = [ThiefView(sp, tint=tints[i], label=labels[i], alpha=alphas[i], main=(i == len(spawns) - 1))
                         for i, sp in enumerate(spawns)]
         if snap is None:
-            snap = {"guard": (4, 4), "guard_dir": cfg.E, "search_dir": cfg.N, "cone": frozenset(), "scone": frozenset()}
-        self.guard = GuardView(snap["guard"], snap["guard_dir"])
-        self.guard.cone0 = self.guard.cone1 = snap["cone"]
-        self.search = SearchView(self.m.search, snap.get("search_dir"))
-        self.search.cone0 = self.search.cone1 = snap.get("scone", frozenset())
+            snap = {"guards": [((4, 4), cfg.E, frozenset())],
+                    "lights": [(p, cfg.N, frozenset()) for p in getattr(self.m, "turrets", [])],
+                    "lasers": {}, "gems": list(getattr(self.m, "gems", []))}
+        self.guards = []
+        for pos, d, cone in snap["guards"]:
+            g = GuardView(pos, d)
+            g.cone0 = g.cone1 = cone
+            self.guards.append(g)
+        self.searches = []
+        for pos, d, cone in snap.get("lights", []):
+            sv = SearchView(pos, d)
+            sv.cone0 = sv.cone1 = cone
+            self.searches.append(sv)
+        self.guard = self.guards[0]
+        self.search = self.searches[0] if self.searches else SearchView(None, None)
+        self.lasers0 = dict(snap.get("lasers", {}))
+        self.lasers1 = dict(self.lasers0)
+        self.jewels = list(snap.get("gems", []))
+        self.jewel_fly = []                      # [x0, y0, color, age]
+        self.alert_xy = None
         self.footprints = []
         self.gold_present = True
         self.gem_fly = 0.0
@@ -492,31 +566,55 @@ class Renderer:
             f[3] += 1
         self.footprints = [f for f in self.footprints if f[3] < 26]
         if guard_new is not None:
-            g = self.guard
-            g.p0, g.a0 = g.p1, g.a1
-            g.p1 = center(guard_new["guard"])
-            g.a1 = DIR_ANGLE[guard_new["guard_dir"]]
-            g.d1 = guard_new["guard_dir"]
-            g.cone0, g.cone1 = g.cone1, guard_new["cone"]
-            sv = self.search
-            if sv.p is not None and guard_new.get("search_dir") is not None:
+            for g, (pos, d, cone) in zip(self.guards, guard_new["guards"]):
+                g.p0, g.a0 = g.p1, g.a1
+                g.p1 = center(pos)
+                g.a1 = DIR_ANGLE[d]
+                g.d1 = d
+                g.cone0, g.cone1 = g.cone1, cone
+            for sv, (pos, d, cone) in zip(self.searches, guard_new.get("lights", [])):
                 sv.a0 = sv.a1
-                sv.a1 = DIR_ANGLE[guard_new["search_dir"]]
-                sv.d1 = guard_new["search_dir"]
-                sv.cone0, sv.cone1 = sv.cone1, guard_new["scone"]
+                sv.a1 = DIR_ANGLE[d]
+                sv.d1 = d
+                sv.cone0, sv.cone1 = sv.cone1, cone
+            self.lasers0, self.lasers1 = self.lasers1, dict(guard_new.get("lasers", {}))
+        for th, info in zip(self.thieves, infos):
+            if th.main and info.get("gem") is not None:
+                th.gem_now = info["gem"]
         main_new = news[-1]
         if main_new is not None:
             t = main_new["thief"]
-            lit = self.guard.cone1 | self.search.cone1
+            lit = self.lit_now()
             self.danger = any((t[0] + dx, t[1] + dy) in lit for dx, dy in cfg.DIR_VEC)
 
+    def lit_now(self):
+        lit = set()
+        for v in self.guards + self.searches:
+            lit |= v.cone1
+        for g_, on in self.lasers1.items():
+            if on:
+                lit |= set(self.m.laser_tiles[g_])
+        return lit
+
     def end_step(self):
-        g = self.guard
-        g.p0, g.a0, g.cone0 = g.p1, g.a1, g.cone1
-        self.search.a0, self.search.cone0 = self.search.a1, self.search.cone1
+        for g in self.guards:
+            g.p0, g.a0, g.cone0 = g.p1, g.a1, g.cone1
+        for sv in self.searches:
+            sv.a0, sv.cone0 = sv.a1, sv.cone1
+        self.lasers0 = dict(self.lasers1)
         for th in self.thieves:
             th.p0, th.a0 = th.p1, th.a1
             x, y = th.p1
+            gi = getattr(th, "gem_now", None)
+            if gi is not None:
+                th.gem_now = None
+                pos = self.m.gems[gi]
+                if pos in self.jewels:
+                    self.jewels.remove(pos)
+                col = JEWEL_COLORS[gi % len(JEWEL_COLORS)]
+                self.jewel_fly.append([x, y, col, 0])
+                self.fx.burst(x, y - 6, 24, col, speed=4.5 * K, life=34, size=2.8 * K)
+                self.fx.float_text(f"+{cfg.R_GEM:g} JEWEL", x, y - 44 * K, col, size=int(24 * K))
             if th.gold_now:
                 th.gold_now = False
                 th.has_gold = True
@@ -553,13 +651,17 @@ class Renderer:
         if outcome == "caught":
             if th.main:
                 self.alert_age = 0
-                self.alert_pos = "search" if th.caught_by == "searchlight" else "guard"
+                self.alert_pos = th.caught_by
+                self.alert_xy = self._culprit(th)
                 self.caught_shake = 16
                 self.fx.shake = 12 * K
                 self.fx.flash, self.fx.flash_color = 1.0, (255, 40, 60)
                 self.fx.burst(x, y, 40, C["bad"], speed=6 * K, life=36, size=3.4 * K)
-                who = "THE SEARCHLIGHT" if th.caught_by == "searchlight" else "THE GUARD"
-                self.fx.stamp = fx.Stamp("BUSTED", f"SPOTTED BY {who} ON STEP {th.outcome_step}", C["bad"], angle=-7)
+                if th.caught_by == "laser":
+                    self.fx.stamp = fx.Stamp("BUSTED", f"TRIPPED THE LASER ON STEP {th.outcome_step}", C["bad"], angle=-7)
+                else:
+                    who = "THE SEARCHLIGHT" if th.caught_by == "searchlight" else "THE GUARD"
+                    self.fx.stamp = fx.Stamp("BUSTED", f"SPOTTED BY {who} ON STEP {th.outcome_step}", C["bad"], angle=-7)
                 self.zoom_target, self.focus, self.letter_target = 1.14, (x, y), 1.0
             else:
                 self.fx.burst(x, y, 14, C["bad"], speed=3 * K, life=26, size=2.5 * K)
@@ -578,8 +680,26 @@ class Renderer:
             self.fx.stamp = fx.Stamp("TOO SLOW", "THE SUN CAME UP", (190, 196, 214), angle=-4)
             self.letter_target = 1.0
 
+    def _culprit(self, th):
+        """Pixel position of whoever caught the thief: the nearest guard or
+        turret whose light covers the thief's tile (or the thief, for a laser)."""
+        tile = (int(th.p1[0] // T), int(th.p1[1] // T))
+        if th.caught_by == "laser":
+            return th.p1
+        pool = self.searches if th.caught_by == "searchlight" else self.guards
+        hits = [v for v in pool if tile in v.cone1 or tile in v.cone0 or (v.p if hasattr(v, "p") else v.p1) == th.p1]
+        pool = hits or pool
+        if not pool:
+            return th.p1
+        def where(v):
+            return v.p if isinstance(v, SearchView) else v.p1
+        return min((where(v) for v in pool), key=lambda p: (p[0] - th.p1[0]) ** 2 + (p[1] - th.p1[1]) ** 2)
+
     def tick(self):
         self.frame += 1
+        for j in self.jewel_fly:
+            j[3] += 1
+        self.jewel_fly = [j for j in self.jewel_fly if j[3] < 40]
         self.ep_age += 1
         self.fx.update()
         self.gem_fly = max(0.0, self.gem_fly - 1 / 16)
@@ -694,12 +814,13 @@ class Renderer:
             b.blit(spr, (fxp - spr.get_width() / 2, fyp - spr.get_height() / 2))
 
         # ---- where is everyone this frame? -----------------------------------
-        g = self.guard
-        gpx, gpy = lerp(g.p0[0], g.p1[0], e), lerp(g.p0[1], g.p1[1], e)
-        gang = lerp_angle(g.a0, g.a1, ease_out_cubic(min(1, t * 1.3)))
-        g_moving = g.p0 != g.p1 and t < 1
+        gposes = []                                   # (x, y, angle, moving) per guard
+        for g in self.guards:
+            gposes.append((lerp(g.p0[0], g.p1[0], e), lerp(g.p0[1], g.p1[1], e),
+                           lerp_angle(g.a0, g.a1, ease_out_cubic(min(1, t * 1.3))), g.p0 != g.p1 and t < 1))
+        gpx, gpy, gang, g_moving = gposes[0]
+        sangs = [lerp_angle(sv.a0, sv.a1, smoothstep(min(1, t * 1.1))) for sv in self.searches]
         sv = self.search
-        sang = lerp_angle(sv.a0, sv.a1, smoothstep(min(1, t * 1.1))) if sv.p else 0
         thief_draws = []
         for th in self.thieves:
             x, y = lerp(th.p0[0], th.p1[0], e), lerp(th.p0[1], th.p1[1], e)
@@ -725,7 +846,19 @@ class Renderer:
             thief_draws.append((th, x, y, ang, scale, alpha, moving, t))
             if scale > 0.05 and alpha > 5:
                 b.blit(self.shadow, (x - self.shadow.get_width() / 2 + 3 * K, y - self.shadow.get_height() / 2 + 16 * K))
-        b.blit(self.shadow, (gpx - self.shadow.get_width() / 2 + 3 * K, gpy - self.shadow.get_height() / 2 + 17 * K))
+        for x_, y_, _, _ in gposes:
+            b.blit(self.shadow, (x_ - self.shadow.get_width() / 2 + 3 * K, y_ - self.shadow.get_height() / 2 + 17 * K))
+        # lasers: 0..1 how "on" each group is this frame (they snap on with a flicker)
+        laser_lv = {}
+        for g_ in self.laser_glow:
+            on0, on1 = self.lasers0.get(g_, False), self.lasers1.get(g_, False)
+            if on0 == on1:
+                lv = 1.0 if on1 else 0.0
+            elif on1:
+                lv = 0.0 if t < 0.35 else (1.0 if (self.frame // 2) % 2 or t > 0.7 else 0.3)
+            else:
+                lv = max(0.0, 1 - t * 2.5)
+            laser_lv[g_] = lv
 
         # ---- lighting ---------------------------------------------------------
         flicker = 0.93 + 0.045 * math.sin(self.frame * 0.13) + 0.025 * math.sin(self.frame * 0.71 + 1.3)
@@ -744,18 +877,26 @@ class Renderer:
         for th, x, y, ang, scale, alpha, mv, _ in thief_draws:
             if scale > 0.05 and alpha > 5:
                 lights.append((self.L_thief if th.main else self.L_ghost, x, y, alpha / 255 * min(1, scale)))
-        lights.append((self.L_guard, gpx, gpy, 1.0))
-        if sv.p:
-            led_on = (self.frame // 18) % 2 == 0
-            lights.append((self.L_led, sv.p[0], sv.p[1], 0.9 if led_on else 0.35))
+        for x_, y_, _, _ in gposes:
+            lights.append((self.L_guard, x_, y_, 1.0))
+        led_on = (self.frame // 18) % 2 == 0
+        for s_ in self.searches:
+            lights.append((self.L_led, s_.p[0], s_.p[1], 0.9 if led_on else 0.35))
+        for g_, (surf, (lx, ly), _, _) in self.laser_glow.items():
+            if laser_lv[g_] > 0.01:
+                lights.append((surf, lx + surf.get_width() / 2, ly + surf.get_height() / 2,
+                               laser_lv[g_] * (0.85 + 0.15 * math.sin(self.frame * 0.5))))
+        for jx, jy in self.jewels:
+            cx_, cy_ = center((jx, jy))
+            lights.append((self.L_jewel, cx_, cy_, 0.7 + 0.3 * math.sin(self.frame * 0.08 + jx)))
         if self.fx.flash > 0.05:
             m_ = thief_draws[-1]
             lights.append((self.L_flash, m_[1], m_[2], self.fx.flash * 0.8))
         R = int(self.cone_range)
-        beams = [(self._beam(gpx, gpy, gang, self.L_cone, self.L_core, flicker), gpx, gpy)]
-        if sv.p:
-            sweep = 0.92 + 0.08 * math.sin(self.frame * 0.4)
-            beams.append((self._beam(sv.p[0], sv.p[1], sang, self.L_scone, None, sweep, skip_self=True), *sv.p))
+        beams = [(self._beam(x_, y_, a_, self.L_cone, self.L_core, flicker), x_, y_) for x_, y_, a_, _ in gposes]
+        sweep = 0.92 + 0.08 * math.sin(self.frame * 0.4)
+        for s_, a_ in zip(self.searches, sangs):
+            beams.append((self._beam(s_.p[0], s_.p[1], a_, self.L_scone, None, sweep, skip_self=True), *s_.p))
 
         self.dark = self.dark_static.copy()
         scaled = []
@@ -790,7 +931,8 @@ class Renderer:
             if "P" in self.overlays:
                 self._draw_policy(b, state)
         if "L" in self.overlays:
-            for cone0, cone1, mk in ((g.cone0, g.cone1, self.lit_marker), (sv.cone0, sv.cone1, self.search_marker)):
+            for cone0, cone1, mk in ([(g.cone0, g.cone1, self.lit_marker) for g in self.guards] +
+                                     [(s_.cone0, s_.cone1, self.search_marker) for s_ in self.searches]):
                 for tile in cone1 | cone0:
                     a = min(1.0, (e if tile in cone1 else 0) + ((1 - e) if tile in cone0 else 0))
                     if a > 0.02:
@@ -803,6 +945,21 @@ class Renderer:
             self._draw_god_rays(b, gx_, gy_ - 6 * K + bob)
             draw_gem(b, gx_, gy_ - 6 * K + bob, 1.15)
         self._draw_rope(b)
+        for jx, jy in self.jewels:
+            cx_, cy_ = center((jx, jy))
+            col = JEWEL_COLORS[self.m.gems.index((jx, jy)) % len(JEWEL_COLORS)]
+            bb = math.sin(self.frame * 0.07 + jx * 1.3) * 2.2 * K
+            sh = pygame.Surface((int(22 * K), int(8 * K)), pygame.SRCALPHA)
+            pygame.draw.ellipse(sh, (0, 0, 0, 110), sh.get_rect())
+            b.blit(sh, (cx_ - sh.get_width() / 2, cy_ + 9 * K))
+            draw_jewel(b, cx_, cy_ - 4 * K + bb, col, 1.35)
+            if (self.frame + jx * 7) % 50 < 8:                      # a glint now and then
+                k_ = ((self.frame + jx * 7) % 50) / 8
+                r_ = 7 * K * math.sin(math.pi * k_)
+                gx0, gy0 = cx_ + 4 * K, cy_ - 10 * K + bb
+                pygame.draw.aaline(b, (255, 255, 255), (gx0 - r_, gy0), (gx0 + r_, gy0))
+                pygame.draw.aaline(b, (255, 255, 255), (gx0, gy0 - r_), (gx0, gy0 + r_))
+        self._draw_lasers(b, laser_lv)
         for th, x, y, ang, scale, alpha, moving, tt in thief_draws:
             if scale <= 0.05 or alpha <= 5:
                 continue
@@ -813,13 +970,17 @@ class Renderer:
                 spr = spr.copy()
                 spr.set_alpha(alpha)
             b.blit(spr, (x - spr.get_width() / 2, y - spr.get_height() / 2 + math.sin(self.frame * 0.1) * 1.2 * K))
-        gspr = guard_sprite(gang, t, g_moving)
-        b.blit(gspr, (gpx - gspr.get_width() / 2, gpy - gspr.get_height() / 2))
-        if sv.p:
-            tspr = turret_sprite(sang)
-            b.blit(tspr, (sv.p[0] - tspr.get_width() / 2, sv.p[1] - tspr.get_height() / 2))
-            if (self.frame // 18) % 2 == 0:
-                aa_circle(b, (255, 60, 70), (sv.p[0] - 5 * K, sv.p[1] + 5 * K), max(2, 2.5 * K))
+        for x_, y_, a_, mv_ in gposes:
+            gspr = guard_sprite(a_, t, mv_)
+            b.blit(gspr, (x_ - gspr.get_width() / 2, y_ - gspr.get_height() / 2))
+        for s_, a_ in zip(self.searches, sangs):
+            tspr = turret_sprite(a_)
+            b.blit(tspr, (s_.p[0] - tspr.get_width() / 2, s_.p[1] - tspr.get_height() / 2))
+            if led_on:
+                aa_circle(b, (255, 60, 70), (s_.p[0] - 5 * K, s_.p[1] + 5 * K), max(2, 2.5 * K))
+        for jx_, jy_, col, age in self.jewel_fly:                  # jewel pocketed: spin up and vanish
+            kk = age / 40
+            draw_jewel(b, jx_, jy_ - 30 * K * ease_out_cubic(kk), col, 1.0 + 0.6 * kk, int(255 * (1 - kk)))
         if self.gem_fly > 0:
             m_ = thief_draws[-1]
             kk = ease_out_cubic(1 - self.gem_fly)
@@ -827,12 +988,13 @@ class Renderer:
         if neon:
             self._draw_neon(b, neon, neon_on)
 
-        if random.random() < 0.8:                                  # dust motes in the torch beam
-            a = gang + random.uniform(-self.cone_half, self.cone_half) * 0.85
-            d = random.uniform(0.25, 0.9) * self.cone_range
-            px, py = gpx + math.cos(a) * d, gpy + math.sin(a) * d
-            if not self._is_wall_px(px, py):
-                self.fx.mote(px, py, (255, 226, 160))
+        for x_, y_, a_, _ in gposes:
+            if random.random() < 0.8:                              # dust motes in the torch beams
+                a = a_ + random.uniform(-self.cone_half, self.cone_half) * 0.85
+                d = random.uniform(0.25, 0.9) * self.cone_range
+                px, py = x_ + math.cos(a) * d, y_ + math.sin(a) * d
+                if not self._is_wall_px(px, py):
+                    self.fx.mote(px, py, (255, 226, 160))
         self._draw_sparkles(b, gx_, gy_ - 6 * K + bob)
         self.fx.draw_additive(b)
 
@@ -852,7 +1014,7 @@ class Renderer:
             if th.label and th.outcome != "escape":
                 self._draw_label(b, th.label, x, y - 44 * K, th.tint or C["thief"], alpha)
         if self.alert_age >= 0:
-            self._draw_alert(b, (gpx, gpy) if self.alert_pos == "guard" else sv.p)
+            self._draw_alert(b, self.alert_xy or (gpx, gpy))
 
         self.fx.draw_normal(b)
 
@@ -890,6 +1052,28 @@ class Renderer:
         self._draw_sidebar(hud)
 
     # ---- post ---------------------------------------------------------------
+    def _draw_lasers(self, b, levels):
+        for g_, (surf, _, p0, p1) in self.laser_glow.items():
+            lv = levels.get(g_, 0.0)
+            if lv <= 0.01:
+                # off: a faint dotted guide so you can see where it will be
+                n = 10
+                for i in range(n):
+                    if (i + self.frame // 6) % 2:
+                        continue
+                    a0 = (lerp(p0[0], p1[0], i / n), lerp(p0[1], p1[1], i / n))
+                    a1 = (lerp(p0[0], p1[0], (i + 0.5) / n), lerp(p0[1], p1[1], (i + 0.5) / n))
+                    pygame.draw.aaline(b, (110, 40, 56), a0, a1)
+                continue
+            wob = 1 + 0.25 * math.sin(self.frame * 0.9)
+            for w_, col in ((max(3, int(7 * K * wob)), (255, 30, 60)), (max(2, int(3 * K)), (255, 120, 140)), (1, (255, 235, 240))):
+                c = tuple(int(v * lv) for v in col)
+                thick_line(b, c, p0, p1, w_) if w_ > 1 else pygame.draw.aaline(b, c, p0, p1)
+            # sparks where the beam hits the emitters
+            if random.random() < 0.35 * lv:
+                ex, ey = (p0, p1)[random.random() < 0.5]
+                self.fx.burst(ex, ey, 2, (255, 80, 110), speed=2 * K, life=14, size=1.6 * K)
+
     def _bloom(self, b):
         """Bright things bleed light: shrink, keep only the brightest, blur, add back."""
         q = pygame.transform.smoothscale(b, (self.bw // 4, self.bh // 4))
@@ -1029,10 +1213,18 @@ class Renderer:
         b.blit(spr, (pos[0] - spr.get_width() / 2 + 18 * K, pos[1] - 46 * K - spr.get_height() / 2))
 
     # ---- brain overlays ---------------------------------------------------
+    def _qmap(self, state):
+        key = tuple(state[2:])
+        if getattr(self, "_qmap_key", None) != key:
+            self._qmap_key = key
+            self._qmap_val = {(x, y): self.qfunc((x, y) + key) for (x, y) in self.m.floor}
+        return self._qmap_val
+
     def _draw_values(self, b, state):
         vals = {}
+        qm = self._qmap(state)
         for (x, y) in self.m.floor:
-            q = self.qfunc((x, y) + tuple(state[2:]))
+            q = qm[(x, y)]
             if q.any():
                 vals[(x, y)] = float(q.max())
         if not vals:
@@ -1048,8 +1240,9 @@ class Renderer:
             b.blit(s, (x * T + T - s.get_width() - 4, y * T + T - s.get_height() - 2))
 
     def _draw_policy(self, b, state):
+        qm = self._qmap(state)
         for (x, y) in self.m.floor:
-            q = self.qfunc((x, y) + tuple(state[2:]))
+            q = qm[(x, y)]
             if not q.any():
                 continue
             a = int(q.argmax())
@@ -1195,6 +1388,21 @@ class Renderer:
                         vt = fx.text("ui_med", 13, f"{v:+.2f}", C["text"] if chosen else C["text_dim"])
                         s.blit(vt, (x + 320 - vt.get_width(), ry + 2))
             y += 5 * 30 + 4
+            why = hud.get("why")
+            if why:                                  # Phase 4: the linear brain can say WHY
+                self._section(s, "WHY THAT MOVE  (BIGGEST REASONS)", x, y)
+                y += 22
+                big = max(abs(c) for _, c in why) or 1
+                for name, c in why[:4]:
+                    s.blit(fx.text("ui", 12, WHY_NAMES.get(name, name), C["text_dim"]), (x, y + 1))
+                    bw = int(70 * abs(c) / big)
+                    col = C["good"] if c > 0 else C["bad"]
+                    pygame.draw.rect(s, (24, 30, 54), (x + 196, y + 5, 70, 8), border_radius=4)
+                    pygame.draw.rect(s, col, (x + 196 + (70 - bw if c < 0 else 0), y + 5, max(3, bw), 8), border_radius=4)
+                    vt = fx.text("ui_med", 12, f"{c:+.1f}", C["text"])
+                    s.blit(vt, (x + 324 - vt.get_width(), y + 1))
+                    y += 19
+                y += 6
 
         # ---- the guard's brain (Phase 3) ----
         gq = hud.get("guard_q")
@@ -1222,9 +1430,17 @@ class Renderer:
             self._section(s, "SECURITY FEED", x, y)
             y += 22
             names = {"N": "NORTH", "E": "EAST", "S": "SOUTH", "W": "WEST"}
-            rows = [("GUARD", C["cone"], f"{hud.get('guard_mode', 'PATROLLING')}  ·  FACING {names[cfg.DIR_NAME[self.guard.d1]]}")]
-            if self.search.p:
-                rows.append(("SEARCHLIGHT", C["search"], f"SWEEPING  ·  FACING {names[cfg.DIR_NAME[self.search.d1]]}"))
+            many = len(self.guards) > 1 or len(self.searches) > 1
+            rows = [(f"GUARD {i + 1}" if many else "GUARD", C["cone"],
+                     f"{hud.get('guard_mode', 'PATROLLING')}  ·  FACING {names[cfg.DIR_NAME[g.d1]]}")
+                    for i, g in enumerate(self.guards)]
+            rows += [(f"SEARCHLIGHT {i + 1}" if many else "SEARCHLIGHT", C["search"],
+                      f"SWEEPING  ·  FACING {names[cfg.DIR_NAME[s_.d1]]}") for i, s_ in enumerate(self.searches)]
+            for g_ in sorted(self.lasers1):
+                rows.append((f"LASER GRID {g_.upper()}", (255, 60, 90), "ARMED" if self.lasers1[g_] else "off"))
+            if self.m.gems:
+                left = len(self.jewels)
+                rows.append(("JEWELS", JEWEL_COLORS[0], f"{len(self.m.gems) - left} OF {len(self.m.gems)} POCKETED  ·  +{cfg.R_GEM:g} EACH"))
             rows.append(("EXIT HATCH", C["door_open"] if self.hatch_u > 0.5 else C["door_locked"],
                          "OPEN" if self.hatch_u > 0.5 else "LOCKED  ·  NEEDS THE GOLD"))
             for name, colr, text_ in rows:

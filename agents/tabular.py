@@ -24,20 +24,24 @@ import config as cfg
 
 
 class RouteEncoder:
-    """(tx, ty, gx, gy, gdir, search_phase, gold) -> (tx, ty, route_index, gold).
+    """(tx, ty, ..., has_gold, gems, w) -> (tx, ty, w, has_gold[, gems]).
 
-    The searchlight runs in lockstep with the guard's loop, so route_index
-    already tells you where it points: search_phase is redundant and dropped.
+    All the scripted security runs off one clock w, so w tells you where every
+    guard, searchlight and laser is. Same information, a much smaller table.
+    (On the single-guard maps w is exactly "how far along its loop the guard is".)
     """
 
     name = "route"
 
     def __init__(self, env):
-        self.index = env.guard.index
-        self.shape = (env.museum.w, env.museum.h, len(env.guard.route), 2)
+        m = env.museum
+        self.gems = len(m.gems)
+        self.shape = (m.w, m.h, m.L, 2) + ((2 ** self.gems,) if self.gems else ())
 
     def __call__(self, s):
-        return (s[0], s[1], self.index[(s[2], s[3], s[4])], s[6])
+        if self.gems:
+            return (s[0], s[1], s[8], s[6], s[7])
+        return (s[0], s[1], s[8], s[6])
 
 
 class FullEncoder:
